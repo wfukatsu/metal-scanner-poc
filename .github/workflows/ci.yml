@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  swift-core-and-ios:
+    name: Swift Core Tests & iOS Build
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run MetalScannerCore unit tests
+        run: swift test --package-path ios/MetalScannerCore
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios/MetalScannerApp
+        run: xcodegen generate
+
+      - name: Build iOS app for simulator
+        working-directory: ios/MetalScannerApp
+        run: |
+          xcodebuild \
+            -project MetalScannerApp.xcodeproj \
+            -scheme MetalScannerApp \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+  python-gateway-and-eval:
+    name: Python Gateway & Evaluation Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install server dependencies
+        run: pip install -r server/requirements.txt
+
+      - name: Run FastAPI gateway tests
+        run: python -m unittest discover -s server/tests -v
+
+      - name: Run evaluation tool tests
+        run: python -m unittest discover -s tools/tests -v
