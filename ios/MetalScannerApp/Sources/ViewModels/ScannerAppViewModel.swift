@@ -56,6 +56,22 @@ public final class ScannerAppViewModel: ObservableObject {
     @Published public var lightingEnvIdInput: String = ""
     @Published public var alloyGradeInput: String = ""
 
+    /// Toggle between standard 35% ROI and compact 18% ROI for small specimens (coins, fasteners).
+    @Published public var useSmallSpecimenROI: Bool = false {
+        didSet {
+            setupLiveFramePipeline()
+        }
+    }
+
+    public var activeROIRect: ROIRectNormalized {
+        useSmallSpecimenROI ? .smallCenter : .defaultCenter
+    }
+
+    public func setCameraZoomFactor(_ factor: CGFloat) {
+        cameraService.setZoomFactor(factor)
+        setupLiveFramePipeline()
+    }
+
     // Multi-angle BRDF session state (Issue #3)
     @Published public private(set) var multiAngleObservations: [AngleObservation] = []
     @Published public private(set) var lastMultiAngleSummary: MultiAngleBRDFSummary? = nil
@@ -202,7 +218,8 @@ public final class ScannerAppViewModel: ObservableObject {
 
     private func setupLiveFramePipeline() {
         let gate = self.liveInferenceGate
-        cameraService.setLiveFrameHandler(roi: .defaultCenter, minInterval: 0.45) { [weak self] roiImage in
+        let sensorROI = activeROIRect.scaledForUncroppedSensor(zoomFactor: Double(cameraService.zoomFactor))
+        cameraService.setLiveFrameHandler(roi: sensorROI, minInterval: 0.45) { [weak self] roiImage in
             guard gate.tryEnter() else { return }
             Task { @MainActor [weak self] in
                 defer { gate.leave() }
@@ -324,7 +341,7 @@ public final class ScannerAppViewModel: ObservableObject {
             let magReading = await magnetometerService.sampleForCurrentScan()
 
             // 2. Capture ambient + flash pair and crop central ROI
-            let capture = try await cameraService.captureAmbientAndFlashPair(roi: .defaultCenter)
+            let capture = try await cameraService.captureAmbientAndFlashPair(roi: activeROIRect)
 
             // 3. Extract deterministic ROI features (+ linear RAW / calibrated CIE L*a*b* when Bayer RAW succeeded)
             let rawRadiometric: RawRadiometricFeatureSet?
@@ -503,7 +520,7 @@ public final class ScannerAppViewModel: ObservableObject {
         }
 
         do {
-            let capture = try await cameraService.captureAmbientAndFlashPair(roi: .defaultCenter)
+            let capture = try await cameraService.captureAmbientAndFlashPair(roi: activeROIRect)
             guard let ambLinear = capture.ambientLinearROI, let flLinear = capture.flashLinearROI else {
                 captureErrorMessage = "複数角度BRDF計測には Bayer RAW 取得対応端末が必要です。"
                 return
@@ -643,11 +660,24 @@ public final class ScannerAppViewModel: ObservableObject {
 
         do {
             let magReading = await magnetometerService.sampleForCurrentScan()
-            let capture = try await cameraService.captureAmbientAndFlashPair(roi: .defaultCenter)
+            let capture = try await cameraService.captureAmbientAndFlashPair(roi: activeROIRect)
+            let rawRadiometric: RawRadiometricFeatureSet?
+            if let ambLinear = capture.ambientLinearROI, let flLinear = capture.flashLinearROI {
+                rawRadiometric = try? featureExtractor.extractRawRadiometricFeatures(
+                    ambientLinear: ambLinear,
+                    flashLinear: flLinear,
+                    ambientMeta: capture.ambientExposureMeta,
+                    flashMeta: capture.flashExposureMeta,
+                    calibration: colorCalibrationService.activeProfile
+                )
+            } else {
+                rawRadiometric = nil
+            }
             let features = try featureExtractor.extractFeatures(
                 ambientROI: capture.ambientROIImage,
                 flashROI: capture.flashROIImage,
-                magneticField: magReading
+                magneticField: magReading,
+                rawRadiometric: rawRadiometric
             )
 
             let record = try await mlTrainer.addSample(

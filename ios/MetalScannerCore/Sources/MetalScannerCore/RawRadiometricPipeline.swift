@@ -742,6 +742,27 @@ public struct RawRadiometricProcessor: Sendable {
         )
     }
 
+    /// Recommends a retry Torch intensity level (`0.01...1.0`) when an initial fixed-level Torch pulse
+    /// clips the sensor at close range or yields too little flash SNR at long range.
+    /// Returns `nil` when the current Torch level is already within the linear sweet spot.
+    public func recommendedRetryTorchLevel(
+        currentLevel: Float,
+        flashClippedRatio: Double,
+        flashContributionRatio: Double?
+    ) -> Float? {
+        if flashClippedRatio >= 0.20 && currentLevel > 0.05 {
+            // Heavy close-range saturation: step down aggressively while keeping exposure lock identical
+            return flashClippedRatio >= 0.70 ? 0.04 : max(0.04, currentLevel * 0.3)
+        }
+        if let eta = flashContributionRatio,
+           eta < minFlashContributionRatio,
+           flashClippedRatio < 0.05,
+           currentLevel < 0.60 {
+            return min(0.75, max(0.60, currentLevel * 3.0))
+        }
+        return nil
+    }
+
     /// Evaluates radiometric linearity (`R^2`) against known neutral patch reflectances (e.g., ColorChecker bottom 6 patches).
     public func evaluateGrayLinearityR2(
         measuredLinearY: [Double],

@@ -79,8 +79,16 @@ public final class CameraCaptureService: NSObject, ObservableObject {
     @Published public private(set) var isBayerRAWSupported: Bool = false
     @Published public var preferBayerRAWCapture: Bool = true
     @Published public var preferredIlluminationMode: IlluminationMode = .torchPulse
+    @Published public private(set) var zoomFactor: CGFloat = 1.0
+    @Published public private(set) var lastTorchLevel: Float = 0.20
     @Published public private(set) var lastConstraints: [String] = []
     @Published public private(set) var setupErrorMessage: String? = nil
+
+    /// Updates software/sensor-crop zoom factor (`1.0...4.0`) without mutating `device.videoZoomFactor`.
+    /// Keeping hardware `videoZoomFactor == 1.0` ensures iOS AVFoundation always permits Bayer RAW DNG capture.
+    public func setZoomFactor(_ target: CGFloat) {
+        zoomFactor = max(1.0, min(target, 4.0))
+    }
 
     public override init() {
         let layer = AVCaptureVideoPreviewLayer(session: session)
@@ -290,6 +298,8 @@ public final class CameraCaptureService: NSObject, ObservableObject {
         // 1. Lock exposure, WB, focus as much as possible and record any constraints (FR-03)
         let lockResult = lockCameraParameters(device: device)
         let useRaw = preferBayerRAWCapture && bayerRawPixelFormat != nil
+        let effectiveZoom = Double(max(1.0, zoomFactor))
+        let sensorROI = roi.scaledForUncroppedSensor(zoomFactor: effectiveZoom)
 
         // 2. Capture ambient photo (flash OFF)
         let ambientCapture = try await capturePhotoWithOptionalRAW(
@@ -298,23 +308,30 @@ public final class CameraCaptureService: NSObject, ObservableObject {
             illuminationMode: .ambientOnly,
             useBayerRAW: useRaw
         )
+        let ambientLinear = ambientCapture.rawDNGData.flatMap { decodeLinearROIFromDNG($0, roi: sensorROI) }
+        let radiometricProcessor = RawRadiometricProcessor()
+        let ambientLinStats = ambientLinear.flatMap { try? radiometricProcessor.computeLinearStats(from: $0) }
 
         // Small pause to keep hardware pipeline settled between shots
         try? await Task.sleep(nanoseconds: 120_000_000)
 
-        // 3. Capture active-illumination photo (True Tone flash OR fixed-level short torch pulse)
+        // 3. Capture active-illumination photo (True Tone flash OR adaptive-level short torch pulse)
         var constraints = lockResult.constraints
         let flashSupported = device.hasFlash && photoOutput.supportedFlashModes.contains(.on)
         let torchSupported = device.hasTorch && device.isTorchModeSupported(.on)
-        let flashCapture: CapturedFrameBundle
+        var flashCapture: CapturedFrameBundle
+        var flashLinear: LinearRGBImageBuffer? = nil
         let flashFired: Bool
         let actualMode: IlluminationMode
 
         if requestedMode == .torchPulse && torchSupported && device.isTorchAvailable {
-            let torchOn = setTorch(device: device, enabled: true)
+            let initialLevel: Float = 0.20
+            let torchOn = setTorch(device: device, enabled: true, level: initialLevel)
             if torchOn {
+                defer { setTorch(device: device, enabled: false) }
                 // Allow LED current & intensity to stabilize (~180ms) before shutter
                 try? await Task.sleep(nanoseconds: 180_000_000)
+                var chosenLevel = initialLevel
                 flashCapture = try await capturePhotoWithOptionalRAW(
                     flashMode: .off,
                     device: device,
@@ -322,6 +339,40 @@ public final class CameraCaptureService: NSObject, ObservableObject {
                     useBayerRAW: useRaw
                 )
                 setTorch(device: device, enabled: false)
+
+                flashLinear = flashCapture.rawDNGData.flatMap { decodeLinearROIFromDNG($0, roi: sensorROI) }
+                if let flLin = flashLinear,
+                   let flStats = try? radiometricProcessor.computeLinearStats(from: flLin) {
+                    let eta: Double? = ambientLinStats.map { amb in
+                        radiometricProcessor.computeLinearFlashDelta(
+                            ambientStats: amb,
+                            flashStats: flStats,
+                            ambientMeta: ambientCapture.exposureMeta,
+                            flashMeta: flashCapture.exposureMeta
+                        ).flashContributionRatio
+                    }
+                    if let retryLevel = radiometricProcessor.recommendedRetryTorchLevel(
+                        currentLevel: initialLevel,
+                        flashClippedRatio: flStats.clippedRatio,
+                        flashContributionRatio: eta
+                    ) {
+                        // Retry once with stepped-down (or boosted) Torch level under the exact same locked exposure
+                        if setTorch(device: device, enabled: true, level: retryLevel) {
+                            try? await Task.sleep(nanoseconds: 180_000_000)
+                            let retryCapture = try await capturePhotoWithOptionalRAW(
+                                flashMode: .off,
+                                device: device,
+                                illuminationMode: .torchPulse,
+                                useBayerRAW: useRaw
+                            )
+                            setTorch(device: device, enabled: false)
+                            flashCapture = retryCapture
+                            flashLinear = retryCapture.rawDNGData.flatMap { decodeLinearROIFromDNG($0, roi: sensorROI) }
+                            chosenLevel = retryLevel
+                        }
+                    }
+                }
+                lastTorchLevel = chosenLevel
                 flashFired = true
                 actualMode = .torchPulse
             } else {
@@ -332,6 +383,7 @@ public final class CameraCaptureService: NSObject, ObservableObject {
                     illuminationMode: .ambientOnly,
                     useBayerRAW: useRaw
                 )
+                flashLinear = flashCapture.rawDNGData.flatMap { decodeLinearROIFromDNG($0, roi: sensorROI) }
                 flashFired = false
                 actualMode = .ambientOnly
             }
@@ -343,6 +395,7 @@ public final class CameraCaptureService: NSObject, ObservableObject {
                     illuminationMode: .trueToneFlash,
                     useBayerRAW: useRaw
                 )
+                flashLinear = flashCapture.rawDNGData.flatMap { decodeLinearROIFromDNG($0, roi: sensorROI) }
                 flashFired = true
                 actualMode = .trueToneFlash
             } catch {
@@ -361,6 +414,7 @@ public final class CameraCaptureService: NSObject, ObservableObject {
                 illuminationMode: .ambientOnly,
                 useBayerRAW: useRaw
             )
+            flashLinear = flashCapture.rawDNGData.flatMap { decodeLinearROIFromDNG($0, roi: sensorROI) }
             flashFired = false
             actualMode = .ambientOnly
         }
@@ -385,12 +439,9 @@ public final class CameraCaptureService: NSObject, ObservableObject {
         self.lastConstraints = constraints
 
         // 4. Normalize orientation, crop central ROI, resize to bounded JPEG (NFR-03: send ROI only)
-        let ambientROI = try extractNormalizedROI(from: ambientCapture.jpegData, roi: roi)
-        let flashROI = try extractNormalizedROI(from: flashCapture.jpegData, roi: roi)
-
-        // 5. Decode linear RGB ROI from Bayer RAW DNG when available (CIRAWFilter linear space)
-        let ambientLinear = ambientCapture.rawDNGData.flatMap { decodeLinearROIFromDNG($0, roi: roi) }
-        let flashLinear = flashCapture.rawDNGData.flatMap { decodeLinearROIFromDNG($0, roi: roi) }
+        // Because hardware `videoZoomFactor` stays 1.0 for Bayer RAW compatibility, both JPEG and DNG use `sensorROI`.
+        let ambientROI = try extractNormalizedROI(from: ambientCapture.jpegData, roi: sensorROI)
+        let flashROI = try extractNormalizedROI(from: flashCapture.jpegData, roi: sensorROI)
 
         return DualCaptureOutput(
             ambientROIImage: ambientROI.cgImage,
@@ -399,7 +450,7 @@ public final class CameraCaptureService: NSObject, ObservableObject {
             flashROIJPegData: flashROI.jpegData,
             width: ambientROI.cgImage.width,
             height: ambientROI.cgImage.height,
-            roi: roi,
+            roi: sensorROI,
             conditions: conditions,
             ambientDNGData: ambientCapture.rawDNGData,
             flashDNGData: flashCapture.rawDNGData,
@@ -529,14 +580,15 @@ public final class CameraCaptureService: NSObject, ObservableObject {
     }
 
     @discardableResult
-    private func setTorch(device: AVCaptureDevice, enabled: Bool) -> Bool {
+    private func setTorch(device: AVCaptureDevice, enabled: Bool, level: Float = 0.20) -> Bool {
         guard device.hasTorch else { return false }
         do {
             try device.lockForConfiguration()
             defer { device.unlockForConfiguration() }
             if enabled {
                 guard device.isTorchModeSupported(.on) else { return false }
-                try device.setTorchModeOn(level: 1.0)
+                let clamped = max(0.01, min(level, AVCaptureDevice.maxAvailableTorchLevel))
+                try device.setTorchModeOn(level: clamped)
             } else if device.isTorchModeSupported(.off) {
                 device.torchMode = .off
             }
@@ -558,7 +610,10 @@ public final class CameraCaptureService: NSObject, ObservableObject {
         let gains = device.deviceWhiteBalanceGains
         let wbArray = [Double(gains.redGain), Double(gains.greenGain), Double(gains.blueGain)]
 
-        if useBayerRAW, let rawFormat = bayerRawPixelFormat {
+        let liveRawFormat = photoOutput.availableRawPhotoPixelFormatTypes.first(where: {
+            AVCapturePhotoOutput.isBayerRAWPixelFormat($0)
+        })
+        if useBayerRAW, let rawFormat = liveRawFormat, device.videoZoomFactor <= 1.001 {
             let settings = AVCapturePhotoSettings(
                 rawPixelFormatType: rawFormat,
                 processedFormat: [AVVideoCodecKey: AVVideoCodecType.jpeg]

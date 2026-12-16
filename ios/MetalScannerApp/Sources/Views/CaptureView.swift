@@ -157,9 +157,14 @@ public struct CaptureView: View {
     private var cameraSection: some View {
         switch camera.permissionState {
         case .authorized:
-            ZStack {
-                CameraPreviewView(previewLayer: camera.previewLayer, roi: .defaultCenter)
-                    .frame(height: 270)
+            VStack(spacing: 8) {
+                ZStack {
+                    CameraPreviewView(
+                        previewLayer: camera.previewLayer,
+                        roi: viewModel.activeROIRect,
+                        previewZoomFactor: camera.zoomFactor
+                    )
+                        .frame(height: 270)
 
                 VStack {
                     HStack {
@@ -217,6 +222,43 @@ public struct CaptureView: View {
                         Spacer(minLength: 0)
                     }
                     .padding(10)
+                }
+                }
+
+                // Compact optical framing controls for small specimens (coins, fasteners) and adaptive Torch readout
+                HStack(spacing: 8) {
+                    Button {
+                        let nextZoom: CGFloat = camera.zoomFactor >= 1.5 ? 1.0 : 2.0
+                        viewModel.setCameraZoomFactor(nextZoom)
+                    } label: {
+                        Label(
+                            camera.zoomFactor >= 1.5 ? "ズーム 2×" : "ズーム 1×",
+                            systemImage: camera.zoomFactor >= 1.5 ? "minus.magnifyingglass" : "plus.magnifyingglass"
+                        )
+                        .font(.caption.bold())
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(camera.zoomFactor >= 1.5 ? .blue : .secondary)
+
+                    Button {
+                        viewModel.useSmallSpecimenROI.toggle()
+                    } label: {
+                        Label(
+                            viewModel.useSmallSpecimenROI ? "小物ROI 18%" : "標準ROI 35%",
+                            systemImage: viewModel.useSmallSpecimenROI ? "viewfinder.circle.fill" : "viewfinder"
+                        )
+                        .font(.caption.bold())
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(viewModel.useSmallSpecimenROI ? .orange : .secondary)
+
+                    Spacer(minLength: 0)
+
+                    if camera.preferredIlluminationMode == .torchPulse {
+                        Text(String(format: "Torch 自動(%.0f%%)", camera.lastTorchLevel * 100))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
 

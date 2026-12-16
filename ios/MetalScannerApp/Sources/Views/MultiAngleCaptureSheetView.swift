@@ -22,7 +22,12 @@ public struct MultiAngleCaptureSheetView: View {
             ScrollView {
                 VStack(spacing: 14) {
                     ZStack(alignment: .topTrailing) {
-                        CameraPreviewView(previewLayer: camera.previewLayer, roi: .defaultCenter, showROIOverlay: true)
+                        CameraPreviewView(
+                            previewLayer: camera.previewLayer,
+                            roi: viewModel.activeROIRect,
+                            showROIOverlay: true,
+                            previewZoomFactor: camera.zoomFactor
+                        )
                             .frame(height: 230)
 
                         tiltGaugeBadge
