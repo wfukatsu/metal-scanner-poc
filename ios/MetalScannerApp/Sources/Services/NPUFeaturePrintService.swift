@@ -90,7 +90,7 @@ public struct NPUFeaturePrintService: Sendable {
         }
     }
 
-    /// Builds the 1,552-dim multimodal feature vector (768 ambient + 768 flash + 16 optical/magnetic).
+    /// Builds the 1,568-dim v2 multimodal feature vector (768 ambient + 768 flash + 32 optical/RAW/Lab/BRDF/magnetic).
     public func extractMultimodalVector(
         ambientROI: CGImage,
         flashROI: CGImage,
@@ -98,7 +98,7 @@ public struct NPUFeaturePrintService: Sendable {
     ) throws -> [Float] {
         let ambientEmb = try extractEmbedding(from: ambientROI)
         let flashEmb = try extractEmbedding(from: flashROI)
-        return try vectorBuilder.build(
+        return try vectorBuilder.buildV2(
             ambientVisionEmbedding: ambientEmb,
             flashVisionEmbedding: flashEmb,
             features: features

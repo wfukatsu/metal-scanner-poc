@@ -34,6 +34,10 @@ public struct ResultComparisonView: View {
 
                         comparisonCard(scan)
 
+                        if scan.features.rawRadiometric != nil || scan.features.multiAngleBRDF != nil {
+                            radiometricAndBRDFCard(scan)
+                        }
+
                         featuresCard(scan)
 
                         groundTruthCard(scan)
@@ -517,6 +521,114 @@ public struct ResultComparisonView: View {
         case .aiFailed: return .red
         case .notComparable: return .secondary
         }
+    }
+
+    private func radiometricAndBRDFCard(_ scan: ScanRecord) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("RAW 線形差分・CIE Lab・BRDF 実測値", systemImage: "camera.filters")
+                    .font(.subheadline.bold())
+                Spacer()
+                if scan.captureConditions.capturedBayerRAW == true {
+                    Text("Bayer RAW")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.green.opacity(0.18))
+                        .foregroundStyle(.green)
+                        .clipShape(Capsule())
+                }
+            }
+
+            if let raw = scan.features.rawRadiometric {
+                HStack(spacing: 8) {
+                    telemetryTile(
+                        title: "線形フラッシュ ΔY",
+                        value: String(format: "%+.4f", raw.linearFlashDelta.deltaLuminance),
+                        accent: .primary
+                    )
+                    telemetryTile(
+                        title: "フラッシュ寄与比 η",
+                        value: String(format: "%.2f", raw.linearFlashDelta.flashContributionRatio),
+                        accent: raw.linearFlashDelta.flashContributionRatio >= 0.35 ? .green : (raw.linearFlashDelta.flashContributionRatio >= 0.15 ? .blue : .orange)
+                    )
+                    telemetryTile(
+                        title: "RAW 飽和率",
+                        value: String(format: "%.1f%%", raw.flashLinear.clippedRatio * 100),
+                        accent: raw.flashLinear.clippedRatio < 0.25 ? .green : .orange
+                    )
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("色校正: \(raw.usedColorCheckerCalibration ? "ColorChecker RPCC 適用 (\(raw.calibrationProfileId ?? "-"))" : "未校正（線形sRGB基準）") / 光源: \(raw.linearFlashDelta.illuminationMode.displayNameJa)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    if let ambLab = raw.ambientLab {
+                        Text(String(
+                            format: "通常光 Lab: L*=%.1f  a*=%+.1f  b*=%+.1f  C*=%.1f  h=%.1f°",
+                            ambLab.medianL, ambLab.medianA, ambLab.medianB, ambLab.medianChroma, ambLab.hueAngleDegrees
+                        ))
+                    }
+                    if let flLab = raw.flashOnlyLab {
+                        Text(String(
+                            format: "フラッシュ差分 Lab: L*=%.1f  a*=%+.1f  b*=%+.1f  C*=%.1f  h=%.1f°",
+                            flLab.medianL, flLab.medianA, flLab.medianB, flLab.medianChroma, flLab.hueAngleDegrees
+                        ))
+                    }
+                }
+                .font(.caption.monospacedDigit())
+
+                if let warning = raw.linearFlashDelta.qualityWarning {
+                    Label(warning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            if let brdf = scan.features.multiAngleBRDF, brdf.angleCount >= 2 {
+                Divider()
+                HStack(spacing: 8) {
+                    telemetryTile(
+                        title: "鏡面減衰勾配",
+                        value: String(format: "%.4f", brdf.specularDecaySlope),
+                        accent: .indigo
+                    )
+                    telemetryTile(
+                        title: "角度色度シフト ΔC",
+                        value: String(format: "%.1f", brdf.chromaShiftAcrossAngles),
+                        accent: brdf.chromaShiftAcrossAngles >= 14.0 ? .orange : .indigo
+                    )
+                    telemetryTile(
+                        title: "異方性スコア",
+                        value: String(format: "%.2f", brdf.meanAnisotropyIndex),
+                        accent: .indigo
+                    )
+                }
+                Text("複数角度観測: \(brdf.angleCount)角度 / 推奨代表角 \(Int(brdf.recommendedPrimaryAngleDeg))°" + (brdf.azimuthalReflectanceRatio.map { String(format: " / 方位比 %.2f", $0) } ?? ""))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(Color(.secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func telemetryTile(title: String, value: String, accent: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Text(value)
+                .font(.subheadline.bold().monospacedDigit())
+                .foregroundStyle(accent)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(Color(.tertiarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
     private func featuresCard(_ scan: ScanRecord) -> some View {

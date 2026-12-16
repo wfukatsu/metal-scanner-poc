@@ -153,10 +153,21 @@ public struct HistoryListView: View {
                 Divider()
                 HStack(spacing: 10) {
                     if filterMode == .identify {
-                        Button("材質識別CSV作成") {
+                        Button("CSV作成") {
                             if let url = try? historyStore.exportIdentifyCSVFile() {
                                 csvURL = url
                                 statusMessage = "材質識別CSVを作成しました。"
+                            }
+                        }
+                        .font(.caption.bold())
+                        .buttonStyle(.bordered)
+                        .disabled(historyStore.identifyScans.isEmpty)
+
+                        Button("評価用一括JSON") {
+                            if let url = try? historyStore.exportAllIdentifyScansBatchJSONFile() {
+                                jsonURL = url
+                                let rawCount = historyStore.rawDatasetBundleCount()
+                                statusMessage = "全\(historyStore.identifyScans.count)件の評価用バッチJSONを作成しました（RAW DNG保存フォルダ: \(rawCount)件）。"
                             }
                         }
                         .font(.caption.bold())

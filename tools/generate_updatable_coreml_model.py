@@ -27,7 +27,7 @@ import struct
 from pathlib import Path
 from typing import Iterable, Sequence
 
-INPUT_DIM = 768 + 768 + 16  # 1552
+INPUT_DIM = 768 + 768 + 32  # 1568 (v2: 768 ambient + 768 flash + 32 radiometric/Lab/BRDF/magnetic)
 HIDDEN_DIM = 64
 CLASS_LABELS: tuple[str, ...] = (
     "carbon_steel",
@@ -178,12 +178,12 @@ def _softmax_layer(name: str, input_name: str, output_name: str) -> bytes:
     )
 
 
-def build_updatable_metal_classifier_mlmodel(seed: int = 20261216) -> bytes:
+def build_updatable_metal_classifier_mlmodel(seed: int = 20261216, input_dim: int = INPUT_DIM) -> bytes:
     rng = random.Random(seed)
 
     # Deterministic small Xavier/He initialization
-    w1_scale = math.sqrt(2.0 / INPUT_DIM) * 0.5
-    w1 = [rng.gauss(0.0, w1_scale) for _ in range(INPUT_DIM * HIDDEN_DIM)]
+    w1_scale = math.sqrt(2.0 / input_dim) * 0.5
+    w1 = [rng.gauss(0.0, w1_scale) for _ in range(input_dim * HIDDEN_DIM)]
     b1 = [0.0] * HIDDEN_DIM
 
     w2_scale = math.sqrt(1.0 / HIDDEN_DIM) * 0.5
@@ -195,7 +195,7 @@ def build_updatable_metal_classifier_mlmodel(seed: int = 20261216) -> bytes:
             name="hidden_dense",
             input_name="features",
             output_name="hidden_pre",
-            in_channels=INPUT_DIM,
+            in_channels=input_dim,
             out_channels=HIDDEN_DIM,
             weights=w1,
             biases=b1,
@@ -256,10 +256,10 @@ def build_updatable_metal_classifier_mlmodel(seed: int = 20261216) -> bytes:
     metadata = (
         _field_string(
             1,
-            "On-device updatable neural network classifier for Metal Scanner PoC "
-            "(Vision FeaturePrint Rev2 ambient+flash + optical/magnetic features).",
+            "On-device updatable neural network classifier v2 for Metal Scanner PoC "
+            "(Vision FeaturePrint Rev2 ambient+flash + RAW/Lab/BRDF/magnetic features).",
         )
-        + _field_string(2, "1.0.0")
+        + _field_string(2, "2.0.0")
         + _field_string(3, "metal-scanner-poc")
     )
 
@@ -268,8 +268,8 @@ def build_updatable_metal_classifier_mlmodel(seed: int = 20261216) -> bytes:
             1,
             _array_feature_desc(
                 "features",
-                "1552-dim multimodal feature vector (768 ambient + 768 flash + 16 optical/magnetic).",
-                [INPUT_DIM],
+                f"{input_dim}-dim multimodal feature vector (768 ambient + 768 flash + {input_dim - 1536} optical/RAW/Lab/BRDF/magnetic).",
+                [input_dim],
             ),
         )
         + _field_bytes(
@@ -289,8 +289,8 @@ def build_updatable_metal_classifier_mlmodel(seed: int = 20261216) -> bytes:
             50,
             _array_feature_desc(
                 "features",
-                "1552-dim training feature vector.",
-                [INPUT_DIM],
+                f"{input_dim}-dim training feature vector.",
+                [input_dim],
             ),
         )
         + _field_bytes(
@@ -320,11 +320,17 @@ def main() -> None:
         default=Path("ios/MetalScannerApp/Resources/MetalMaterialClassifier.mlmodel"),
         help="Destination path for the generated .mlmodel file.",
     )
+    parser.add_argument(
+        "--input-dim",
+        type=int,
+        default=INPUT_DIM,
+        help="Feature vector input dimension (default: 1568 for v2 RAW/Lab/BRDF).",
+    )
     args = parser.parse_args()
-    data = build_updatable_metal_classifier_mlmodel()
+    data = build_updatable_metal_classifier_mlmodel(input_dim=args.input_dim)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(data)
-    print(f"Generated {args.output} ({len(data):,} bytes, input_dim={INPUT_DIM}, classes={len(CLASS_LABELS)})")
+    print(f"Generated {args.output} ({len(data):,} bytes, input_dim={args.input_dim}, classes={len(CLASS_LABELS)})")
 
 
 if __name__ == "__main__":
