@@ -239,12 +239,14 @@ public struct LocalRuleClassifier: Sendable {
             return Decision(predictedClass: .unknown, candidates: [], rationale: notes)
         }
 
-        // 2. Choose best Lab representation: prefer isolated linear flash-only Lab when SNR is sufficient
+        // 2. Choose best Lab representation: prefer isolated linear flash-only Lab when SNR, lightness, and exposure stability are sufficient
         let selectedLab: RobustLabStats
         let sourceLabel: String
         if let flashLab = raw.flashOnlyLab,
            raw.flashLinear.clippedRatio < 0.35,
-           raw.linearFlashDelta.flashContributionRatio >= 0.15 {
+           raw.linearFlashDelta.flashContributionRatio >= 0.15,
+           raw.linearFlashDelta.qualityWarning == nil,
+           flashLab.medianL >= 10.0 {
             selectedLab = flashLab
             sourceLabel = "\(calibTag)・線形フラッシュ差分Lab (η=\(String(format: "%.2f", raw.linearFlashDelta.flashContributionRatio)))"
         } else if let ambLab = raw.ambientLab {
