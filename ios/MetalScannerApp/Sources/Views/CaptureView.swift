@@ -7,12 +7,14 @@ public struct CaptureView: View {
     @ObservedObject var camera: CameraCaptureService
     @ObservedObject var magnetometer: MagnetometerService
     @ObservedObject var trainer: OnDeviceCoreMLTrainer
+    @ObservedObject var calibrationService: ColorCalibrationService
 
     public init(viewModel: ScannerAppViewModel) {
         self.viewModel = viewModel
         self.camera = viewModel.cameraService
         self.magnetometer = viewModel.magnetometerService
         self.trainer = viewModel.mlTrainer
+        self.calibrationService = viewModel.colorCalibrationService
     }
 
     public var body: some View {
@@ -57,6 +59,8 @@ public struct CaptureView: View {
 
                 magnetometerSection
 
+                radiometricAndMultiAngleSection
+
                 metadataQuickSection
 
                 disclaimerBanner
@@ -81,6 +85,12 @@ public struct CaptureView: View {
             NavigationStack {
                 ResultComparisonView(viewModel: viewModel)
             }
+        }
+        .sheet(isPresented: $viewModel.showCalibrationSheet) {
+            ColorCalibrationGuideView(viewModel: viewModel)
+        }
+        .sheet(isPresented: $viewModel.showMultiAngleSheet) {
+            MultiAngleCaptureSheetView(viewModel: viewModel)
         }
     }
 
@@ -313,6 +323,71 @@ public struct CaptureView: View {
                     .font(.caption)
                     .buttonStyle(.bordered)
                 }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(Color(.secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var radiometricAndMultiAngleSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("RAW 校正・複数角度 BRDF 計測", systemImage: "camera.filters")
+                    .font(.subheadline.bold())
+                Spacer()
+                Text(camera.isBayerRAWSupported ? "Bayer RAW" : "JPEG")
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(camera.isBayerRAWSupported ? Color.green.opacity(0.18) : Color.secondary.opacity(0.15))
+                    .foregroundStyle(camera.isBayerRAWSupported ? .green : .secondary)
+                    .clipShape(Capsule())
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    viewModel.showCalibrationSheet = true
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label("ColorChecker 校正", systemImage: "checkerboard.rectangle")
+                            .font(.caption.bold())
+                        if let prof = calibrationService.activeProfile {
+                            Text(String(format: "済 (ΔE00 %.2f)", prof.looMeanDeltaE00))
+                                .font(.caption2)
+                                .foregroundStyle(.green)
+                        } else {
+                            Text("未校正（任意）")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.bordered)
+                .disabled(camera.permissionState != .authorized)
+
+                Button {
+                    viewModel.showMultiAngleSheet = true
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label("複数角度 BRDF", systemImage: "angle")
+                            .font(.caption.bold())
+                        if viewModel.multiAngleObservations.isEmpty {
+                            Text("15° / 30° / 45°")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("\(viewModel.multiAngleObservations.count)角度 記録済")
+                                .font(.caption2)
+                                .foregroundStyle(.blue)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.bordered)
+                .disabled(camera.permissionState != .authorized)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

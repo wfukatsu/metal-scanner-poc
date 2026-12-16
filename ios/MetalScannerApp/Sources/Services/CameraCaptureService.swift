@@ -2,6 +2,7 @@
 import CoreGraphics
 import CoreImage
 import Foundation
+import ImageIO
 import MetalScannerCore
 import UIKit
 
@@ -48,6 +49,12 @@ public struct DualCaptureOutput: Sendable {
     public let height: Int
     public let roi: ROIRectNormalized
     public let conditions: CaptureConditions
+    public let ambientDNGData: Data?
+    public let flashDNGData: Data?
+    public let ambientLinearROI: LinearRGBImageBuffer?
+    public let flashLinearROI: LinearRGBImageBuffer?
+    public let ambientExposureMeta: RawExposureMetadata?
+    public let flashExposureMeta: RawExposureMetadata?
 }
 
 public struct FullFrameCaptureOutput: Sendable {
@@ -69,6 +76,9 @@ public final class CameraCaptureService: NSObject, ObservableObject {
     @Published public private(set) var permissionState: CameraPermissionState = .notDetermined
     @Published public private(set) var isSessionRunning: Bool = false
     @Published public private(set) var isFlashSupported: Bool = false
+    @Published public private(set) var isBayerRAWSupported: Bool = false
+    @Published public var preferBayerRAWCapture: Bool = true
+    @Published public var preferredIlluminationMode: IlluminationMode = .trueToneFlash
     @Published public private(set) var lastConstraints: [String] = []
     @Published public private(set) var setupErrorMessage: String? = nil
 
@@ -88,6 +98,8 @@ public final class CameraCaptureService: NSObject, ObservableObject {
     private var isConfigured = false
     private var isCapturing = false
     private var activePhotoDelegate: SinglePhotoCaptureDelegate?
+    private var activeRawPairDelegate: PairedRawPhotoCaptureDelegate?
+    private var bayerRawPixelFormat: OSType?
 
     private let featureExtractor = FeatureExtractor()
 
@@ -157,7 +169,7 @@ public final class CameraCaptureService: NSObject, ObservableObject {
         let frameDelegate = liveFrameDelegate
         let videoQueue = videoOutputQueue
 
-        let configResult: Result<(AVCaptureDevice, Bool), CameraCaptureError> = await withCheckedContinuation { continuation in
+        let configResult: Result<(AVCaptureDevice, Bool, OSType?), CameraCaptureError> = await withCheckedContinuation { continuation in
             sessionQueue.async {
                 captureSession.beginConfiguration()
                 captureSession.sessionPreset = .photo
@@ -182,6 +194,10 @@ public final class CameraCaptureService: NSObject, ObservableObject {
                     if captureSession.canAddOutput(output) {
                         captureSession.addOutput(output)
                         output.maxPhotoQualityPrioritization = .balanced
+                        // Explicitly disable Apple ProRAW so Bayer RAW bypasses Deep Fusion / Smart HDR tone mapping
+                        if output.isAppleProRAWSupported {
+                            output.isAppleProRAWEnabled = false
+                        }
                     }
 
                     if captureSession.canAddOutput(videoOut) {
@@ -198,7 +214,10 @@ public final class CameraCaptureService: NSObject, ObservableObject {
                     }
 
                     captureSession.commitConfiguration()
-                    continuation.resume(returning: .success((device, device.hasFlash)))
+                    let bayerFormat = output.availableRawPhotoPixelFormatTypes.first {
+                        AVCapturePhotoOutput.isBayerRAWPixelFormat($0)
+                    }
+                    continuation.resume(returning: .success((device, device.hasFlash, bayerFormat)))
                 } catch {
                     captureSession.commitConfiguration()
                     continuation.resume(returning: .failure(.cameraUnavailable))
@@ -207,9 +226,11 @@ public final class CameraCaptureService: NSObject, ObservableObject {
         }
 
         switch configResult {
-        case .success(let (device, hasFlash)):
+        case .success(let (device, hasFlash, bayerFormat)):
             self.videoDevice = device
             self.isFlashSupported = hasFlash
+            self.bayerRawPixelFormat = bayerFormat
+            self.isBayerRAWSupported = (bayerFormat != nil)
             self.isConfigured = true
             self.setupErrorMessage = nil
             if !hasFlash {
@@ -236,9 +257,13 @@ public final class CameraCaptureService: NSObject, ObservableObject {
         }
     }
 
-    /// Captures two sequential frames (ambient then flash) while locking exposure, white balance,
-    /// and focus to the greatest extent supported by the hardware (FR-02, FR-03).
-    public func captureAmbientAndFlashPair(roi: ROIRectNormalized = .defaultCenter) async throws -> DualCaptureOutput {
+    /// Captures two sequential frames (ambient then flash/torch) while locking exposure, white balance,
+    /// and focus to the greatest extent supported by the hardware (FR-02, FR-03, Issue #1).
+    /// When Bayer RAW is supported and enabled, captures paired DNG + JPEG and decodes linear ROI buffers.
+    public func captureAmbientAndFlashPair(
+        roi: ROIRectNormalized = .defaultCenter,
+        illuminationMode: IlluminationMode? = nil
+    ) async throws -> DualCaptureOutput {
         guard permissionState == .authorized else {
             throw CameraCaptureError.permissionDenied
         }
@@ -252,34 +277,74 @@ public final class CameraCaptureService: NSObject, ObservableObject {
             throw CameraCaptureError.captureInProgress
         }
 
+        let requestedMode = illuminationMode ?? preferredIlluminationMode
         isCapturing = true
         liveFrameDelegate.setCaptureSuspended(true)
         defer {
             isCapturing = false
             liveFrameDelegate.setCaptureSuspended(false)
+            setTorch(device: device, enabled: false)
             unlockCameraParameters(device: device)
         }
 
         // 1. Lock exposure, WB, focus as much as possible and record any constraints (FR-03)
         let lockResult = lockCameraParameters(device: device)
+        let useRaw = preferBayerRAWCapture && bayerRawPixelFormat != nil
 
         // 2. Capture ambient photo (flash OFF)
-        let ambientData = try await captureSinglePhoto(flashMode: .off)
+        let ambientCapture = try await capturePhotoWithOptionalRAW(
+            flashMode: .off,
+            device: device,
+            illuminationMode: .ambientOnly,
+            useBayerRAW: useRaw
+        )
 
         // Small pause to keep hardware pipeline settled between shots
         try? await Task.sleep(nanoseconds: 120_000_000)
 
-        // 3. Capture flash photo (flash ON if supported and available; record constraint otherwise per AT-09)
+        // 3. Capture active-illumination photo (True Tone flash OR fixed-level short torch pulse)
         var constraints = lockResult.constraints
         let flashSupported = device.hasFlash && photoOutput.supportedFlashModes.contains(.on)
-        let flashAvailable = flashSupported && device.isFlashAvailable
-        let flashData: Data
+        let torchSupported = device.hasTorch && device.isTorchModeSupported(.on)
+        let flashCapture: CapturedFrameBundle
         let flashFired: Bool
+        let actualMode: IlluminationMode
 
-        if flashAvailable {
-            do {
-                flashData = try await captureSinglePhoto(flashMode: .on)
+        if requestedMode == .torchPulse && torchSupported && device.isTorchAvailable {
+            let torchOn = setTorch(device: device, enabled: true)
+            if torchOn {
+                // Allow LED current & intensity to stabilize (~180ms) before shutter
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                flashCapture = try await capturePhotoWithOptionalRAW(
+                    flashMode: .off,
+                    device: device,
+                    illuminationMode: .torchPulse,
+                    useBayerRAW: useRaw
+                )
+                setTorch(device: device, enabled: false)
                 flashFired = true
+                actualMode = .torchPulse
+            } else {
+                constraints.append("Torch パルス点灯に失敗したため、通常光フォールバックで撮影しました。")
+                flashCapture = try await capturePhotoWithOptionalRAW(
+                    flashMode: .off,
+                    device: device,
+                    illuminationMode: .ambientOnly,
+                    useBayerRAW: useRaw
+                )
+                flashFired = false
+                actualMode = .ambientOnly
+            }
+        } else if requestedMode != .ambientOnly && flashSupported && device.isFlashAvailable {
+            do {
+                flashCapture = try await capturePhotoWithOptionalRAW(
+                    flashMode: .on,
+                    device: device,
+                    illuminationMode: .trueToneFlash,
+                    useBayerRAW: useRaw
+                )
+                flashFired = true
+                actualMode = .trueToneFlash
             } catch {
                 constraints.append("フラッシュ撮影に失敗したため再撮影が必要です。")
                 throw error
@@ -287,11 +352,22 @@ public final class CameraCaptureService: NSObject, ObservableObject {
         } else {
             if !flashSupported {
                 constraints.append("フラッシュ非対応端末のため、2枚目もフラッシュなしで撮影しました。")
-            } else {
+            } else if requestedMode != .ambientOnly {
                 constraints.append("フラッシュが一時的に利用不可（発熱等）のため、2枚目もフラッシュなしで撮影しました。")
             }
-            flashData = try await captureSinglePhoto(flashMode: .off)
+            flashCapture = try await capturePhotoWithOptionalRAW(
+                flashMode: .off,
+                device: device,
+                illuminationMode: .ambientOnly,
+                useBayerRAW: useRaw
+            )
             flashFired = false
+            actualMode = .ambientOnly
+        }
+
+        let capturedRAW = (ambientCapture.rawDNGData != nil && flashCapture.rawDNGData != nil)
+        if useRaw && !capturedRAW {
+            constraints.append("Bayer RAW 取得にフォールバックが発生したため、JPEG 統計のみを使用しました。")
         }
 
         let conditions = CaptureConditions(
@@ -300,13 +376,21 @@ public final class CameraCaptureService: NSObject, ObservableObject {
             focusLock: lockResult.focusLock,
             flashSupported: flashSupported,
             flashFired: flashFired,
-            constraints: constraints
+            constraints: constraints,
+            illuminationMode: actualMode,
+            capturedBayerRAW: capturedRAW,
+            ambientExposure: ambientCapture.exposureMeta,
+            flashExposure: flashCapture.exposureMeta
         )
         self.lastConstraints = constraints
 
         // 4. Normalize orientation, crop central ROI, resize to bounded JPEG (NFR-03: send ROI only)
-        let ambientROI = try extractNormalizedROI(from: ambientData, roi: roi)
-        let flashROI = try extractNormalizedROI(from: flashData, roi: roi)
+        let ambientROI = try extractNormalizedROI(from: ambientCapture.jpegData, roi: roi)
+        let flashROI = try extractNormalizedROI(from: flashCapture.jpegData, roi: roi)
+
+        // 5. Decode linear RGB ROI from Bayer RAW DNG when available (CIRAWFilter linear space)
+        let ambientLinear = ambientCapture.rawDNGData.flatMap { decodeLinearROIFromDNG($0, roi: roi) }
+        let flashLinear = flashCapture.rawDNGData.flatMap { decodeLinearROIFromDNG($0, roi: roi) }
 
         return DualCaptureOutput(
             ambientROIImage: ambientROI.cgImage,
@@ -316,7 +400,13 @@ public final class CameraCaptureService: NSObject, ObservableObject {
             width: ambientROI.cgImage.width,
             height: ambientROI.cgImage.height,
             roi: roi,
-            conditions: conditions
+            conditions: conditions,
+            ambientDNGData: ambientCapture.rawDNGData,
+            flashDNGData: flashCapture.rawDNGData,
+            ambientLinearROI: ambientLinear,
+            flashLinearROI: flashLinear,
+            ambientExposureMeta: ambientCapture.exposureMeta,
+            flashExposureMeta: flashCapture.exposureMeta
         )
     }
 
@@ -432,6 +522,226 @@ public final class CameraCaptureService: NSObject, ObservableObject {
         }
     }
 
+    private struct CapturedFrameBundle: Sendable {
+        let jpegData: Data
+        let rawDNGData: Data?
+        let exposureMeta: RawExposureMetadata
+    }
+
+    @discardableResult
+    private func setTorch(device: AVCaptureDevice, enabled: Bool) -> Bool {
+        guard device.hasTorch else { return false }
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            if enabled {
+                guard device.isTorchModeSupported(.on) else { return false }
+                try device.setTorchModeOn(level: 1.0)
+            } else if device.isTorchModeSupported(.off) {
+                device.torchMode = .off
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func capturePhotoWithOptionalRAW(
+        flashMode: AVCaptureDevice.FlashMode,
+        device: AVCaptureDevice,
+        illuminationMode: IlluminationMode,
+        useBayerRAW: Bool
+    ) async throws -> CapturedFrameBundle {
+        let fallbackDuration = CMTimeGetSeconds(device.exposureDuration)
+        let fallbackISO = Double(device.iso)
+        let lensPos = Double(device.lensPosition)
+        let gains = device.deviceWhiteBalanceGains
+        let wbArray = [Double(gains.redGain), Double(gains.greenGain), Double(gains.blueGain)]
+
+        if useBayerRAW, let rawFormat = bayerRawPixelFormat {
+            let settings = AVCapturePhotoSettings(
+                rawPixelFormatType: rawFormat,
+                processedFormat: [AVVideoCodecKey: AVVideoCodecType.jpeg]
+            )
+            settings.photoQualityPrioritization = .balanced
+            if photoOutput.supportedFlashModes.contains(flashMode) {
+                settings.flashMode = flashMode
+            } else {
+                settings.flashMode = .off
+            }
+
+            let pair: (jpeg: Data, raw: Data?) = try await withCheckedThrowingContinuation { continuation in
+                let delegate = PairedRawPhotoCaptureDelegate { [weak self] result in
+                    Task { @MainActor [weak self] in
+                        self?.activeRawPairDelegate = nil
+                        continuation.resume(with: result)
+                    }
+                }
+                self.activeRawPairDelegate = delegate
+                self.photoOutput.capturePhoto(with: settings, delegate: delegate)
+            }
+
+            let meta = extractRawMetadata(
+                from: pair.raw ?? pair.jpeg,
+                fallbackDuration: fallbackDuration,
+                fallbackISO: fallbackISO,
+                lensPosition: lensPos,
+                wbGains: wbArray,
+                illuminationMode: illuminationMode,
+                isBayerRAW: pair.raw != nil
+            )
+            return CapturedFrameBundle(jpegData: pair.jpeg, rawDNGData: pair.raw, exposureMeta: meta)
+        } else {
+            let jpeg = try await captureSinglePhoto(flashMode: flashMode)
+            let meta = extractRawMetadata(
+                from: jpeg,
+                fallbackDuration: fallbackDuration,
+                fallbackISO: fallbackISO,
+                lensPosition: lensPos,
+                wbGains: wbArray,
+                illuminationMode: illuminationMode,
+                isBayerRAW: false
+            )
+            return CapturedFrameBundle(jpegData: jpeg, rawDNGData: nil, exposureMeta: meta)
+        }
+    }
+
+    /// Decodes a Bayer RAW DNG directly into a scene-referred linear RGB ROI buffer using `CIRAWFilter`
+    /// with global/local tone curves, gamut mapping, and noise reduction explicitly disabled.
+    public func decodeLinearROIFromDNG(
+        _ dngData: Data,
+        roi: ROIRectNormalized,
+        maxDimension: Int = 256
+    ) -> LinearRGBImageBuffer? {
+        guard let rawFilter = CIRAWFilter(imageData: dngData, identifierHint: nil) else {
+            return nil
+        }
+        rawFilter.boostAmount = 0.0
+        rawFilter.boostShadowAmount = 0.0
+        if rawFilter.isLocalToneMapSupported {
+            rawFilter.localToneMapAmount = 0.0
+        }
+        rawFilter.isGamutMappingEnabled = false
+        rawFilter.luminanceNoiseReductionAmount = 0.0
+        rawFilter.colorNoiseReductionAmount = 0.0
+        rawFilter.sharpnessAmount = 0.0
+        rawFilter.exposure = 0.0
+        rawFilter.baselineExposure = 0.0
+
+        guard let outputImage = rawFilter.outputImage else { return nil }
+        let extent = outputImage.extent
+        guard extent.width > 8, extent.height > 8 else { return nil }
+
+        // Flip top-left normalized ROI to CIImage bottom-left origin
+        let cropRect = CGRect(
+            x: extent.origin.x + extent.width * roi.x,
+            y: extent.origin.y + extent.height * (1.0 - roi.y - roi.height),
+            width: extent.width * roi.width,
+            height: extent.height * roi.height
+        ).intersection(extent).integral
+
+        guard cropRect.width >= 4, cropRect.height >= 4 else { return nil }
+
+        var cropped = outputImage.cropped(to: cropRect)
+        let maxSide = max(cropRect.width, cropRect.height)
+        if maxSide > Double(maxDimension) {
+            let scale = Double(maxDimension) / Double(maxSide)
+            cropped = cropped.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        }
+
+        let targetExtent = cropped.extent.integral
+        let w = Int(targetExtent.width)
+        let h = Int(targetExtent.height)
+        guard w > 0, h > 0 else { return nil }
+
+        guard let linearSpace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB) else { return nil }
+        let ciContext = CIContext(options: [
+            .workingColorSpace: linearSpace,
+            .outputColorSpace: linearSpace,
+            .useSoftwareRenderer: false
+        ])
+
+        var floatBytes = [Float](repeating: 0, count: w * h * 4)
+        let rowBytes = w * 4 * MemoryLayout<Float>.size
+        floatBytes.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            ciContext.render(
+                cropped,
+                toBitmap: base,
+                rowBytes: rowBytes,
+                bounds: targetExtent,
+                format: .RGBAf,
+                colorSpace: linearSpace
+            )
+        }
+        return try? LinearRGBImageBuffer.fromLinearRGBAFloat(width: w, height: h, floats: floatBytes)
+    }
+
+    private func extractRawMetadata(
+        from data: Data,
+        fallbackDuration: Double,
+        fallbackISO: Double,
+        lensPosition: Double,
+        wbGains: [Double],
+        illuminationMode: IlluminationMode,
+        isBayerRAW: Bool
+    ) -> RawExposureMetadata {
+        var duration = fallbackDuration
+        var iso = fallbackISO
+        var blackLevel: [Double] = [0, 0, 0, 0]
+        var whiteLevel: Double = 16383.0
+        var forwardMatrix1: [Double]? = nil
+        var colorMatrix1: [Double]? = nil
+        var asShotNeutral: [Double]? = nil
+
+        if let src = CGImageSourceCreateWithData(data as CFData, nil),
+           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] {
+            if let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] {
+                if let exp = exif[kCGImagePropertyExifExposureTime] as? Double, exp > 0 {
+                    duration = exp
+                }
+                if let isoArr = exif[kCGImagePropertyExifISOSpeedRatings] as? [Double], let first = isoArr.first, first > 0 {
+                    iso = first
+                }
+            }
+            if let dng = props[kCGImagePropertyDNGDictionary] as? [CFString: Any] {
+                if let bl = dng[kCGImagePropertyDNGBlackLevel] as? [Double], !bl.isEmpty {
+                    blackLevel = bl
+                } else if let blScalar = dng[kCGImagePropertyDNGBlackLevel] as? Double {
+                    blackLevel = [blScalar, blScalar, blScalar, blScalar]
+                }
+                if let wl = dng[kCGImagePropertyDNGWhiteLevel] as? Double, wl > 0 {
+                    whiteLevel = wl
+                } else if let wlArr = dng[kCGImagePropertyDNGWhiteLevel] as? [Double], let first = wlArr.first, first > 0 {
+                    whiteLevel = first
+                }
+                if let fm = dng[kCGImagePropertyDNGForwardMatrix1] as? [Double], fm.count == 9 {
+                    forwardMatrix1 = fm
+                }
+                if let cm = dng[kCGImagePropertyDNGColorMatrix1] as? [Double], cm.count == 9 {
+                    colorMatrix1 = cm
+                }
+                if let neutral = dng[kCGImagePropertyDNGAsShotNeutral] as? [Double], neutral.count == 3 {
+                    asShotNeutral = neutral
+                }
+            }
+        }
+
+        return RawExposureMetadata(
+            exposureDurationSeconds: duration,
+            iso: iso,
+            lensPosition: lensPosition,
+            whiteBalanceGains: wbGains,
+            blackLevel: blackLevel,
+            whiteLevel: whiteLevel,
+            illuminationMode: illuminationMode,
+            isBayerRAW: isBayerRAW,
+            forwardMatrix1: forwardMatrix1,
+            colorMatrix1: colorMatrix1,
+            asShotNeutral: asShotNeutral
+        )
+    }
+
     private func captureSinglePhoto(flashMode: AVCaptureDevice.FlashMode) async throws -> Data {
         let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
         settings.photoQualityPrioritization = .balanced
@@ -509,6 +819,59 @@ public final class CameraCaptureService: NSObject, ObservableObject {
         context.interpolationQuality = .high
         context.draw(image, in: CGRect(x: 0, y: 0, width: newW, height: newH))
         return context.makeImage()
+    }
+}
+
+private final class PairedRawPhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var jpegData: Data?
+    private var rawDNGData: Data?
+    private var firstError: Error?
+    private var didComplete = false
+    private let completion: @Sendable (Result<(jpeg: Data, raw: Data?), Error>) -> Void
+
+    init(completion: @escaping @Sendable (Result<(jpeg: Data, raw: Data?), Error>) -> Void) {
+        self.completion = completion
+    }
+
+    func photoOutput(
+        _ output: AVCapturePhotoOutput,
+        didFinishProcessingPhoto photo: AVCapturePhoto,
+        error: Error?
+    ) {
+        lock.withLock {
+            if let error {
+                if firstError == nil { firstError = error }
+                return
+            }
+            guard let data = photo.fileDataRepresentation() else { return }
+            if photo.isRawPhoto {
+                rawDNGData = data
+            } else {
+                jpegData = data
+            }
+        }
+    }
+
+    func photoOutput(
+        _ output: AVCapturePhotoOutput,
+        didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
+        error: Error?
+    ) {
+        let outcome: Result<(jpeg: Data, raw: Data?), Error>? = lock.withLock {
+            guard !didComplete else { return nil }
+            didComplete = true
+            if let err = error ?? firstError {
+                return .failure(CameraCaptureError.photoEncodingFailed(err.localizedDescription))
+            }
+            guard let jpeg = jpegData else {
+                return .failure(CameraCaptureError.photoEncodingFailed("JPEG画像データが取得できませんでした"))
+            }
+            return .success((jpeg: jpeg, raw: rawDNGData))
+        }
+        if let outcome {
+            completion(outcome)
+        }
     }
 }
 

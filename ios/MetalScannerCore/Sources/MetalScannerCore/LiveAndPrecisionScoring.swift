@@ -454,6 +454,44 @@ public struct PrecisionRefinementEngine: Sendable {
             notes.append("フラッシュが発光していないため、通常光ベースの一次推定にとどまります。")
         }
 
+        // Radiometric RAW / ColorChecker / Multi-Angle BRDF refinement adjustments
+        if let raw = features.rawRadiometric {
+            let eta = raw.linearFlashDelta.flashContributionRatio
+            if raw.usedColorCheckerCalibration {
+                notes.append("ColorChecker 校正済みの線形 RAW / CIE L*a*b* 特徴を参照しました。")
+            } else {
+                notes.append("線形 RAW（未校正）の CIE L*a*b* 特徴を参照しました。")
+            }
+            if eta < 0.15 && flashFired {
+                notes.append(String(format: "線形フラッシュ寄与比が低い（η=%.2f）ため、外光優勢による信頼度低下を反映しました。", eta))
+                for mat in MaterialClass.groundTruthSelectableCases {
+                    scores[mat] = (scores[mat] ?? 0.0) * 0.88
+                }
+            } else if eta >= 0.35 && raw.flashLinear.clippedRatio < 0.25 {
+                notes.append(String(format: "線形フラッシュ差分が良好な S/N（η=%.2f, 飽和率 %.0f%%）を示しました。", eta, raw.flashLinear.clippedRatio * 100))
+                if let leader = scores.max(by: { $0.value < $1.value }), leader.value > 0.25 {
+                    scores[leader.key] = leader.value * 1.06
+                }
+            }
+        }
+
+        if let brdf = features.multiAngleBRDF, brdf.angleCount >= 2 {
+            notes.append(
+                String(
+                    format: "複数角度計測（%d角度）: 鏡面減衰勾配 %.4f、角度間色度シフト ΔC=%.1f、異方性 %.2f。",
+                    brdf.angleCount,
+                    brdf.specularDecaySlope,
+                    brdf.chromaShiftAcrossAngles,
+                    brdf.meanAnisotropyIndex
+                )
+            )
+            // Dichromatic reflection cue: large chroma shift across angles suggests dielectric / painted surface
+            if brdf.chromaShiftAcrossAngles >= 14.0 {
+                scores[.nonMetal] = (scores[.nonMetal] ?? 0.0) * 1.18
+                notes.append("角度間で顕著な色度シフト（二色性反射の兆候）を観測したため、非金属・塗装面の事前重みを補助的に引き上げました。")
+            }
+        }
+
         // Soft magnetic susceptibility adjustment (NEVER forces a classification alone per FR-05)
         if let delta = magDelta {
             if delta >= 15.0 {

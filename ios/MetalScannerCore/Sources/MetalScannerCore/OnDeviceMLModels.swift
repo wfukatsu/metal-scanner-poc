@@ -296,6 +296,9 @@ public struct MultimodalFeatureVectorBuilder: Sendable {
     public static let visionEmbeddingDim = 768
     public static let sensorFeatureDim = 16
     public static let totalDimension = visionEmbeddingDim * 2 + sensorFeatureDim // 1552
+    /// Extended v2 feature vector dimension incorporating calibrated Lab, linear flash delta, and multi-angle BRDF features.
+    public static let extendedSensorFeatureDim = 32
+    public static let totalDimensionV2 = visionEmbeddingDim * 2 + extendedSensorFeatureDim // 1568
 
     public init() {}
 
@@ -323,6 +326,72 @@ public struct MultimodalFeatureVectorBuilder: Sendable {
         vector.append(contentsOf: l2Normalize(flashVisionEmbedding))
         vector.append(contentsOf: encodeSensorFeatures(features))
         return vector
+    }
+
+    /// Builds the 1,568-dim v2 multimodal feature vector (768 ambient + 768 flash + 32 radiometric/Lab/BRDF/magnetic).
+    public func buildV2(
+        ambientVisionEmbedding: [Float],
+        flashVisionEmbedding: [Float],
+        features: FeatureSet
+    ) throws -> [Float] {
+        guard ambientVisionEmbedding.count == Self.visionEmbeddingDim else {
+            throw MultimodalFeatureVectorError.invalidEmbeddingDimension(
+                expected: Self.visionEmbeddingDim,
+                actual: ambientVisionEmbedding.count
+            )
+        }
+        guard flashVisionEmbedding.count == Self.visionEmbeddingDim else {
+            throw MultimodalFeatureVectorError.invalidEmbeddingDimension(
+                expected: Self.visionEmbeddingDim,
+                actual: flashVisionEmbedding.count
+            )
+        }
+
+        var vector: [Float] = []
+        vector.reserveCapacity(Self.totalDimensionV2)
+        vector.append(contentsOf: l2Normalize(ambientVisionEmbedding))
+        vector.append(contentsOf: l2Normalize(flashVisionEmbedding))
+        vector.append(contentsOf: encodeExtendedSensorFeatures(features))
+        return vector
+    }
+
+    /// Encodes 32-dim extended physical features: base 16 dims + 16 dims for RAW linear delta, Lab, calibration, and BRDF.
+    public func encodeExtendedSensorFeatures(_ features: FeatureSet) -> [Float] {
+        var base = encodeSensorFeatures(features)
+        let raw = features.rawRadiometric
+        let brdf = features.multiAngleBRDF
+
+        let hasRaw: Float = raw != nil ? 1.0 : 0.0
+        let hasCalib: Float = (raw?.usedColorCheckerCalibration == true) ? 1.0 : 0.0
+        let ambLab = raw?.ambientLab
+        let flLab = raw?.flashOnlyLab
+
+        let ambL = Float(min(1.0, max(0.0, (ambLab?.medianL ?? 0.0) / 100.0)))
+        let ambA = Float(min(1.0, max(-1.0, (ambLab?.medianA ?? 0.0) / 100.0)))
+        let ambB = Float(min(1.0, max(-1.0, (ambLab?.medianB ?? 0.0) / 100.0)))
+        let ambC = Float(min(1.0, max(0.0, (ambLab?.medianChroma ?? 0.0) / 100.0)))
+
+        let flL = Float(min(1.0, max(0.0, (flLab?.medianL ?? 0.0) / 100.0)))
+        let flA = Float(min(1.0, max(-1.0, (flLab?.medianA ?? 0.0) / 100.0)))
+        let flB = Float(min(1.0, max(-1.0, (flLab?.medianB ?? 0.0) / 100.0)))
+        let flC = Float(min(1.0, max(0.0, (flLab?.medianChroma ?? 0.0) / 100.0)))
+
+        let eta = Float(min(1.0, max(0.0, (raw?.linearFlashDelta.flashContributionRatio ?? 0.0) / 2.0)))
+        let rawClip = Float(min(1.0, max(0.0, raw?.flashLinear.clippedRatio ?? 0.0)))
+
+        let hasBRDF: Float = (brdf != nil && (brdf?.angleCount ?? 0) >= 2) ? 1.0 : 0.0
+        let decaySlope = Float(min(1.0, max(-1.0, (brdf?.specularDecaySlope ?? 0.0) * 10.0)))
+        let chromaShift = Float(min(1.0, max(0.0, (brdf?.chromaShiftAcrossAngles ?? 0.0) / 50.0)))
+        let anisotropy = Float(min(1.0, max(0.0, brdf?.meanAnisotropyIndex ?? 0.0)))
+
+        base.append(contentsOf: [
+            hasRaw, hasCalib,
+            ambL, ambA, ambB, ambC,
+            flL, flA, flB, flC,
+            eta, rawClip,
+            hasBRDF, decaySlope, chromaShift, anisotropy
+        ])
+        return base
     }
 
     public func encodeSensorFeatures(_ features: FeatureSet) -> [Float] {

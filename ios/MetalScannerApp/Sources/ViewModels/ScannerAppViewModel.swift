@@ -30,6 +30,12 @@ public final class ScannerAppViewModel: ObservableObject {
     @Published public var showResultSheet = false {
         didSet { syncLiveStreamingPauseState() }
     }
+    @Published public var showCalibrationSheet = false {
+        didSet { syncLiveStreamingPauseState() }
+    }
+    @Published public var showMultiAngleSheet = false {
+        didSet { syncLiveStreamingPauseState() }
+    }
     @Published public var isLiveDetectionEnabled = true {
         didSet {
             if !isLiveDetectionEnabled {
@@ -47,10 +53,19 @@ public final class ScannerAppViewModel: ObservableObject {
     // Optional lightweight provenance fields for current capture
     @Published public var specimenIdInput: String = ""
     @Published public var surfaceConditionInput: String = ""
+    @Published public var lightingEnvIdInput: String = ""
+    @Published public var alloyGradeInput: String = ""
+
+    // Multi-angle BRDF session state (Issue #3)
+    @Published public private(set) var multiAngleObservations: [AngleObservation] = []
+    @Published public private(set) var lastMultiAngleSummary: MultiAngleBRDFSummary? = nil
+    private var pendingMultiAngleDNGs: [(filename: String, data: Data)] = []
 
     public let livePreviewStore = LivePreviewStore()
     public let cameraService = CameraCaptureService()
     public let magnetometerService = MagnetometerService()
+    public let colorCalibrationService = ColorCalibrationService()
+    public let attitudeService = DeviceAttitudeService()
     public let mlTrainer = OnDeviceCoreMLTrainer()
     public let historyStore = RecordHistoryStore()
     public let deviceCapability = DeviceCapabilityReport.detectCurrentDevice()
@@ -58,6 +73,7 @@ public final class ScannerAppViewModel: ObservableObject {
     public let reuseViewModel: ReuseAssessmentViewModel
 
     private let featureExtractor = FeatureExtractor()
+    private let brdfAnalyzer = MultiAngleBRDFAnalyzer()
     private let localClassifier = LocalRuleClassifier()
     private let liveEvaluator = LivePreviewEvaluator()
     private let precisionRefiner = PrecisionRefinementEngine()
@@ -177,6 +193,8 @@ public final class ScannerAppViewModel: ObservableObject {
             && isLiveDetectionEnabled
             && !showResultSheet
             && !showSettings
+            && !showCalibrationSheet
+            && !showMultiAngleSheet
             && !isScanning
             && !isCapturingTrainingSample
         cameraService.setLiveFrameStreamingPaused(!shouldRun)
@@ -308,11 +326,30 @@ public final class ScannerAppViewModel: ObservableObject {
             // 2. Capture ambient + flash pair and crop central ROI
             let capture = try await cameraService.captureAmbientAndFlashPair(roi: .defaultCenter)
 
-            // 3. Extract deterministic ROI features
+            // 3. Extract deterministic ROI features (+ linear RAW / calibrated CIE L*a*b* when Bayer RAW succeeded)
+            let rawRadiometric: RawRadiometricFeatureSet?
+            if let ambLinear = capture.ambientLinearROI, let flLinear = capture.flashLinearROI {
+                rawRadiometric = try? featureExtractor.extractRawRadiometricFeatures(
+                    ambientLinear: ambLinear,
+                    flashLinear: flLinear,
+                    ambientMeta: capture.ambientExposureMeta,
+                    flashMeta: capture.flashExposureMeta,
+                    calibration: colorCalibrationService.activeProfile
+                )
+            } else {
+                rawRadiometric = nil
+            }
+
+            let brdfSummary = multiAngleObservations.count >= 2
+                ? brdfAnalyzer.summarize(observations: multiAngleObservations)
+                : nil
+
             let features = try featureExtractor.extractFeatures(
                 ambientROI: capture.ambientROIImage,
                 flashROI: capture.flashROIImage,
-                magneticField: magReading
+                magneticField: magReading,
+                rawRadiometric: rawRadiometric,
+                multiAngleBRDF: brdfSummary
             )
 
             let images = ScanImages(
@@ -331,7 +368,10 @@ public final class ScannerAppViewModel: ObservableObject {
                 surfaceCondition: emptyToNil(surfaceConditionInput),
                 deviceModel: UIDevice.current.model,
                 osVersion: "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)",
-                appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
+                appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0",
+                lightingEnvId: emptyToNil(lightingEnvIdInput),
+                calibrationId: colorCalibrationService.activeProfile?.profileId,
+                alloyGrade: emptyToNil(alloyGradeInput)
             )
 
             // 4. On-device Core ML / NPU inference with full ambient + flash + magnetic features
@@ -362,10 +402,168 @@ public final class ScannerAppViewModel: ObservableObject {
                 provenance: provenance
             )
             historyStore.saveIdentifyScan(savedRecord)
+            if let ambDNG = capture.ambientDNGData, let flDNG = capture.flashDNGData {
+                persistRawDatasetBundle(scan: savedRecord, ambientDNG: ambDNG, flashDNG: flDNG)
+            }
             modeState.hasUnsavedIdentifyChanges = false
             showResultSheet = true
         } catch {
             captureErrorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - On-Device ColorChecker Calibration (Issue #2)
+
+    /// Captures the 24-patch ColorChecker inside `chartROI` (preferring Bayer RAW linear decoding,
+    /// with deterministic sRGB->linear fallback on non-RAW devices) and fits a persisted RPCC / CCM profile.
+    @discardableResult
+    public func captureAndCalibrateColorChecker(
+        chartROI: ROIRectNormalized,
+        modelType: ColorCorrectionModelType = .rootPolynomialDegree2,
+        illuminationMode: IlluminationMode = .torchPulse
+    ) async throws -> ColorCalibrationProfile {
+        guard !isScanning else {
+            throw CameraCaptureError.captureInProgress
+        }
+        isScanning = true
+        syncLiveStreamingPauseState()
+        defer {
+            isScanning = false
+            syncLiveStreamingPauseState()
+        }
+
+        let capture = try await cameraService.captureAmbientAndFlashPair(
+            roi: chartROI,
+            illuminationMode: illuminationMode
+        )
+
+        let linearChart: LinearRGBImageBuffer
+        if illuminationMode == .ambientOnly, let ambLinear = capture.ambientLinearROI {
+            linearChart = ambLinear
+        } else if let flLinear = capture.flashLinearROI {
+            linearChart = flLinear
+        } else if let ambLinear = capture.ambientLinearROI {
+            linearChart = ambLinear
+        } else {
+            // Fallback for devices/simulators without Bayer RAW: inverse-sRGB linearize the cropped ROI
+            let srgbBuf = try featureExtractor.makeRGBABuffer(
+                from: illuminationMode == .ambientOnly ? capture.ambientROIImage : capture.flashROIImage,
+                maxDimension: 256
+            )
+            let colorimetry = ColorimetryEngine()
+            var pixels: [LinearRGBPixel] = []
+            pixels.reserveCapacity(srgbBuf.width * srgbBuf.height)
+            var idx = 0
+            while idx < srgbBuf.bytes.count {
+                let rByte = srgbBuf.bytes[idx]
+                let gByte = srgbBuf.bytes[idx + 1]
+                let bByte = srgbBuf.bytes[idx + 2]
+                let sat = (rByte >= 250 && gByte >= 250 && bByte >= 250)
+                pixels.append(
+                    LinearRGBPixel(
+                        r: colorimetry.sRGBToLinear(Double(rByte) / 255.0),
+                        g: colorimetry.sRGBToLinear(Double(gByte) / 255.0),
+                        b: colorimetry.sRGBToLinear(Double(bByte) / 255.0),
+                        isSaturated: sat
+                    )
+                )
+                idx += 4
+            }
+            linearChart = try LinearRGBImageBuffer(width: srgbBuf.width, height: srgbBuf.height, pixels: pixels)
+        }
+
+        return try colorCalibrationService.calibrateFromRectifiedChart(
+            linearChartImage: linearChart,
+            modelType: modelType,
+            ridgeLambda: 1e-4,
+            illuminationMode: illuminationMode,
+            lightingEnvId: emptyToNil(lightingEnvIdInput)
+        )
+    }
+
+    // MARK: - Multi-Angle BRDF Capture Session (Issue #3)
+
+    public func resetMultiAngleSession() {
+        multiAngleObservations.removeAll()
+        pendingMultiAngleDNGs.removeAll()
+        lastMultiAngleSummary = nil
+    }
+
+    /// Captures a single angle observation (e.g. 15° / 30° / 45°) in Bayer RAW and updates the BRDF summary.
+    public func captureMultiAngleObservation(
+        targetAngle: StandardCaptureAngle,
+        azimuthDeg: Double = 0.0
+    ) async {
+        guard !isScanning else { return }
+        isScanning = true
+        syncLiveStreamingPauseState()
+        defer {
+            isScanning = false
+            syncLiveStreamingPauseState()
+        }
+
+        do {
+            let capture = try await cameraService.captureAmbientAndFlashPair(roi: .defaultCenter)
+            guard let ambLinear = capture.ambientLinearROI, let flLinear = capture.flashLinearROI else {
+                captureErrorMessage = "複数角度BRDF計測には Bayer RAW 取得対応端末が必要です。"
+                return
+            }
+
+            let rawFeat = try featureExtractor.extractRawRadiometricFeatures(
+                ambientLinear: ambLinear,
+                flashLinear: flLinear,
+                ambientMeta: capture.ambientExposureMeta,
+                flashMeta: capture.flashExposureMeta,
+                calibration: colorCalibrationService.activeProfile
+            )
+            let anisotropy = brdfAnalyzer.computeStructureTensorAnisotropy(from: ambLinear)
+            let tag = "angle\(Int(targetAngle.rawValue))_az\(Int(azimuthDeg))"
+            let ambFile = capture.ambientDNGData != nil ? "\(tag)_ambient.dng" : nil
+            let flFile = capture.flashDNGData != nil ? "\(tag)_flash.dng" : nil
+
+            if let ambFile, let data = capture.ambientDNGData {
+                pendingMultiAngleDNGs.append((ambFile, data))
+            }
+            if let flFile, let data = capture.flashDNGData {
+                pendingMultiAngleDNGs.append((flFile, data))
+            }
+
+            let obs = AngleObservation(
+                targetAngleDeg: targetAngle.rawValue,
+                measuredTiltDeg: attitudeService.isAvailable ? attitudeService.currentTiltDeg : targetAngle.rawValue,
+                azimuthDeg: azimuthDeg,
+                distanceMeters: nil,
+                linearFlashDelta: rawFeat.linearFlashDelta,
+                ambientLab: rawFeat.ambientLab ?? ColorimetryEngine().computeRobustLabStats(from: ambLinear),
+                flashOnlyLab: rawFeat.flashOnlyLab,
+                structureTensorAnisotropy: anisotropy,
+                ambientDNGFilename: ambFile,
+                flashDNGFilename: flFile
+            )
+            multiAngleObservations.append(obs)
+            lastMultiAngleSummary = brdfAnalyzer.summarize(observations: multiAngleObservations)
+        } catch {
+            captureErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func persistRawDatasetBundle(scan: ScanRecord, ambientDNG: Data, flashDNG: Data) {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let folder = docs
+            .appendingPathComponent("MetalScannerDatasets", isDirectory: true)
+            .appendingPathComponent("scan_\(scan.scanId)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? ambientDNG.write(to: folder.appendingPathComponent("ambient.dng"), options: [.atomic])
+        try? flashDNG.write(to: folder.appendingPathComponent("flash.dng"), options: [.atomic])
+        for item in pendingMultiAngleDNGs {
+            try? item.data.write(to: folder.appendingPathComponent(item.filename), options: [.atomic])
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        if let metaData = try? encoder.encode(scan) {
+            try? metaData.write(to: folder.appendingPathComponent("metadata.json"), options: [.atomic])
         }
     }
 

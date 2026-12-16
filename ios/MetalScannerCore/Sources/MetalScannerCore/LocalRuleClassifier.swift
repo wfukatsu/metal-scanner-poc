@@ -37,6 +37,11 @@ public struct LocalRuleClassifier: Sendable {
     }
 
     private func evaluate(features: FeatureSet) -> Decision {
+        // Prefer radiometric linear RAW + CIE L*a*b* path when available
+        if let raw = features.rawRadiometric, (raw.flashOnlyLab != nil || raw.ambientLab != nil) {
+            return evaluateWithRadiometricLab(raw: raw, mag: features.magneticField)
+        }
+
         let ambient = features.ambient
         let flash = features.flash
         let mag = features.magneticField
@@ -212,6 +217,146 @@ public struct LocalRuleClassifier: Sendable {
             candidates: [.nonMetal],
             rationale: notes
         )
+    }
+
+    /// Calibrated / linear-RAW CIE L*a*b* rule evaluation preserving FR-05 & FR-06 safety guards.
+    private func evaluateWithRadiometricLab(
+        raw: RawRadiometricFeatureSet,
+        mag: MagneticFieldReading
+    ) -> Decision {
+        var notes: [String] = []
+        let calibTag = raw.usedColorCheckerCalibration ? "ColorChecker校正済み" : "線形RAW(未校正)"
+
+        // 1. Severe RAW saturation guard
+        if raw.ambientLinear.clippedRatio >= 0.35 && raw.flashLinear.clippedRatio >= 0.35 {
+            notes.append(
+                String(
+                    format: "RAW画像で通常光(%.0f%%)・フラッシュ(%.0f%%)ともに飽和率が高く、色度計測が困難なため判定不能とします。",
+                    raw.ambientLinear.clippedRatio * 100,
+                    raw.flashLinear.clippedRatio * 100
+                )
+            )
+            return Decision(predictedClass: .unknown, candidates: [], rationale: notes)
+        }
+
+        // 2. Choose best Lab representation: prefer isolated linear flash-only Lab when SNR is sufficient
+        let selectedLab: RobustLabStats
+        let sourceLabel: String
+        if let flashLab = raw.flashOnlyLab,
+           raw.flashLinear.clippedRatio < 0.35,
+           raw.linearFlashDelta.flashContributionRatio >= 0.15 {
+            selectedLab = flashLab
+            sourceLabel = "\(calibTag)・線形フラッシュ差分Lab (η=\(String(format: "%.2f", raw.linearFlashDelta.flashContributionRatio)))"
+        } else if let ambLab = raw.ambientLab {
+            selectedLab = ambLab
+            sourceLabel = "\(calibTag)・通常光線形Lab"
+            if let warn = raw.linearFlashDelta.qualityWarning {
+                notes.append(warn)
+            }
+        } else if let flashLab = raw.flashOnlyLab {
+            selectedLab = flashLab
+            sourceLabel = "\(calibTag)・線形フラッシュ差分Lab"
+        } else {
+            return Decision(predictedClass: .unknown, candidates: [], rationale: ["有効なLab特徴を取得できませんでした。"])
+        }
+
+        // 3. Severe darkness guard in Lab L*
+        if selectedLab.medianL < 8.0 {
+            notes.append("線形Lab明度 L*=\(String(format: "%.1f", selectedLab.medianL)) が極端に低いため判定不能とします。")
+            return Decision(predictedClass: .unknown, candidates: [], rationale: notes)
+        }
+
+        let lStar = selectedLab.medianL
+        let aStar = selectedLab.medianA
+        let bStar = selectedLab.medianB
+        let chroma = selectedLab.medianChroma
+        let hueDeg = selectedLab.hueAngleDegrees
+
+        let strongMagneticDelta: Double? = {
+            guard mag.status == .measured, let delta = mag.deltaMicroTesla else { return nil }
+            return delta >= 30.0 ? delta : nil
+        }()
+
+        // 4. Low chroma -> Silvery / achromatic metallic region (NEVER force-classify per FR-06)
+        if chroma < 11.0 {
+            notes.append(
+                String(
+                    format: "%@ にて低彩度無彩色（L*=%.1f, a*=%+.1f, b*=%+.1f, C*=%.1f）を観測しました。",
+                    sourceLabel, lStar, aStar, bStar, chroma
+                )
+            )
+            if let magDelta = strongMagneticDelta {
+                notes.append(
+                    String(
+                        format: "磁場差 %.1f µT を観測しました（強磁性候補: 鉄・炭素鋼 / フェライト系ステンレス）が、色度と磁場差のみでは単独確定せず判定不能とします。",
+                        magDelta
+                    )
+                )
+                return Decision(predictedClass: .unknown, candidates: [.carbonSteel, .stainless], rationale: notes)
+            } else {
+                // Order silvery candidates using physical reflectance hints without forcing a decision
+                let orderedCandidates: [MaterialClass]
+                if raw.usedColorCheckerCalibration && lStar >= 82.0 {
+                    orderedCandidates = [.aluminum, .stainless, .titanium, .carbonSteel]
+                } else if raw.usedColorCheckerCalibration && lStar <= 66.0 {
+                    orderedCandidates = [.titanium, .carbonSteel, .stainless, .aluminum]
+                } else {
+                    orderedCandidates = [.stainless, .aluminum, .titanium, .carbonSteel]
+                }
+                notes.append("銀色金属群（ステンレス・アルミ・チタン・鉄系）は表面粗さや酸化の影響が大きいため、Lab色度のみでは無理に単独確定せず判定不能とします。")
+                return Decision(predictedClass: .unknown, candidates: orderedCandidates, rationale: notes)
+            }
+        }
+
+        // 5. Copper region in CIE Lab (high +a*, positive +b*, reddish-orange Lab hue angle ~25°..63°)
+        if chroma >= 14.0 && aStar >= 14.0 && bStar >= 8.0 && hueDeg >= 25.0 && hueDeg <= 63.0 {
+            notes.append(
+                String(
+                    format: "%@ にて銅特有の赤橙色度（L*=%.1f, a*=%+.1f, b*=%+.1f, C*=%.1f, h=%.1f°）を観測しました。",
+                    sourceLabel, lStar, aStar, bStar, chroma, hueDeg
+                )
+            )
+            if let magDelta = strongMagneticDelta {
+                notes.append(String(format: "強い磁場差（%.1f µT）を同時観測したため銅めっき鋼材等の可能性を考慮し判定不能とします。", magDelta))
+                return Decision(predictedClass: .unknown, candidates: [.copper, .carbonSteel], rationale: notes)
+            }
+            return Decision(predictedClass: .copper, candidates: [.copper], rationale: notes)
+        }
+
+        // 6. Copper / Brass boundary in Lab hue angle (63°..71°)
+        if chroma >= 14.0 && hueDeg > 63.0 && hueDeg < 71.0 && bStar > 12.0 {
+            notes.append(
+                String(
+                    format: "%@ の色相角 h=%.1f°（C*=%.1f）は銅と真鍮の境界領域のため判定不能とし両者を候補とします。",
+                    sourceLabel, hueDeg, chroma
+                )
+            )
+            return Decision(predictedClass: .unknown, candidates: [.copper, .brass], rationale: notes)
+        }
+
+        // 7. Brass region in CIE Lab (strong +b*, mild a*, golden-yellow Lab hue angle ~71°..102°)
+        if chroma >= 15.0 && bStar >= 18.0 && aStar >= -8.0 && aStar <= 18.0 && hueDeg >= 71.0 && hueDeg <= 102.0 {
+            notes.append(
+                String(
+                    format: "%@ にて真鍮特有の黄銅色度（L*=%.1f, a*=%+.1f, b*=%+.1f, C*=%.1f, h=%.1f°）を観測しました。",
+                    sourceLabel, lStar, aStar, bStar, chroma, hueDeg
+                )
+            )
+            if let magDelta = strongMagneticDelta {
+                notes.append(String(format: "強い磁場差（%.1f µT）を同時観測したため真鍮めっき鋼材等の可能性を考慮し判定不能とします。", magDelta))
+                return Decision(predictedClass: .unknown, candidates: [.brass, .carbonSteel], rationale: notes)
+            }
+            return Decision(predictedClass: .brass, candidates: [.brass], rationale: notes)
+        }
+
+        // 8. Other chromatic surfaces -> painted / anodized / non-metal
+        notes.append(
+            String(
+                format: "%@ の色度（a*=%+.1f, b*=%+.1f, C*=%.1f, h=%.1f°）は銅・真鍮の金属色範囲外であり、塗装・アルマイト・非金属の可能性があるため判定不能とします。",
+                sourceLabel, aStar, bStar, chroma, hueDeg
+            )
+        )
+        return Decision(predictedClass: .unknown, candidates: [.nonMetal], rationale: notes)
     }
 
     private func rgbToHueSaturation(r: Double, g: Double, b: Double) -> (hueDeg: Double, saturation: Double) {
