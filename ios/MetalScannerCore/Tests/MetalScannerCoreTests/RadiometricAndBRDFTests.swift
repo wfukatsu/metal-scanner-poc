@@ -93,6 +93,18 @@ func testExposureNormalizedLinearFlashSubtraction() throws {
     let measY = refY.map { $0 * 0.85 }
     let r2 = processor.evaluateGrayLinearityR2(measuredLinearY: measY, referenceReflectanceY: refY)
     #expect(r2 > 0.9999)
+
+    // High exposure ratio (e.g., True Tone flash overriding exposure lock by >4x) preserves ambient-equivalent scale and warns
+    let ambHigh = RawExposureMetadata(exposureDurationSeconds: 0.03, iso: 640.0, illuminationMode: .ambientOnly)
+    let flLow = RawExposureMetadata(exposureDurationSeconds: 0.01, iso: 50.0, illuminationMode: .trueToneFlash)
+    let highRatioDelta = processor.computeLinearFlashDelta(
+        ambientStats: ambStats,
+        flashStats: flStats,
+        ambientMeta: ambHigh,
+        flashMeta: flLow
+    )
+    #expect(highRatioDelta.deltaLuminance > 1.0)
+    #expect(highRatioDelta.qualityWarning?.contains("Torch") == true)
 }
 
 @Test("Phase 1: Low flash contribution ratio raises quality warning")

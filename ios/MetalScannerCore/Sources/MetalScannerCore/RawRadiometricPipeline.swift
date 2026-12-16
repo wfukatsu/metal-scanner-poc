@@ -677,15 +677,15 @@ public struct RawRadiometricProcessor: Sendable {
         let flScale = flashMeta?.exposureScale
         let isNormalized = (ambScale != nil && flScale != nil)
 
-        // Normalize into ambient-equivalent exposure units when both scales are available
-        // so magnitude remains in intuitive ~[0, 1+] sensor units while compensating for exposure differences.
-        let ambFactor: Double
+        // Normalize flash into ambient-equivalent exposure units (`ambFactor = 1.0`, `flFactor = a / f`)
+        // so linear RGB deltas stay in scene-referred `[0, 1+]` sensor scale for accurate CIE L*a*b* lightness.
+        let ambFactor = 1.0
         let flFactor: Double
+        var exposureRatio: Double = 1.0
         if let a = ambScale, let f = flScale {
-            ambFactor = 1.0 / a
-            flFactor = 1.0 / f
+            flFactor = a / f
+            exposureRatio = max(a / f, f / a)
         } else {
-            ambFactor = 1.0
             flFactor = 1.0
         }
 
@@ -722,6 +722,9 @@ public struct RawRadiometricProcessor: Sendable {
         }
         if contributionRatio < minFlashContributionRatio {
             warnings.append(String(format: "外光に対してフラッシュ寄与比が低い（η=%.2f < %.2f）ため、差分ノイズが増幅している可能性があります。", contributionRatio, minFlashContributionRatio))
+        }
+        if exposureRatio > 4.0 {
+            warnings.append(String(format: "通常光とフラッシュ間で露光比が大きく変動（%.1f倍）しました。露光固定を保つため「固定出力 Torch パルス」モードを推奨します。", exposureRatio))
         }
 
         return LinearFlashDelta(

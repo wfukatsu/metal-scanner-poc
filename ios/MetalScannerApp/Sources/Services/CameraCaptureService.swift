@@ -78,7 +78,7 @@ public final class CameraCaptureService: NSObject, ObservableObject {
     @Published public private(set) var isFlashSupported: Bool = false
     @Published public private(set) var isBayerRAWSupported: Bool = false
     @Published public var preferBayerRAWCapture: Bool = true
-    @Published public var preferredIlluminationMode: IlluminationMode = .trueToneFlash
+    @Published public var preferredIlluminationMode: IlluminationMode = .torchPulse
     @Published public private(set) var lastConstraints: [String] = []
     @Published public private(set) var setupErrorMessage: String? = nil
 
@@ -563,7 +563,8 @@ public final class CameraCaptureService: NSObject, ObservableObject {
                 rawPixelFormatType: rawFormat,
                 processedFormat: [AVVideoCodecKey: AVVideoCodecType.jpeg]
             )
-            settings.photoQualityPrioritization = .balanced
+            // AVFoundation strictly requires `.speed` for Bayer RAW (`.balanced`/`.quality` throw NSInvalidArgumentException)
+            settings.photoQualityPrioritization = .speed
             if photoOutput.supportedFlashModes.contains(flashMode) {
                 settings.flashMode = flashMode
             } else {
