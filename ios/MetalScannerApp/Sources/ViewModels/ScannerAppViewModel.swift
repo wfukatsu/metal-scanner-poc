@@ -498,6 +498,42 @@ public final class ScannerAppViewModel: ObservableObject {
         )
     }
 
+    /// Captures a single neutral white paper / gray card in the central ROI using ambient + Torch RAW
+    /// and fits a persisted 1-point white-reference calibration profile (Exp 2).
+    @discardableResult
+    public func captureAndCalibrateWhiteReference(
+        illuminationMode: IlluminationMode = .torchPulse
+    ) async throws -> ColorCalibrationProfile {
+        guard !isScanning else {
+            throw CameraCaptureError.captureInProgress
+        }
+        isScanning = true
+        syncLiveStreamingPauseState()
+        defer {
+            isScanning = false
+            syncLiveStreamingPauseState()
+        }
+
+        let capture = try await cameraService.captureAmbientAndFlashPair(
+            roi: .defaultCenter,
+            illuminationMode: illuminationMode
+        )
+
+        guard let ambLinear = capture.ambientLinearROI,
+              let flLinear = capture.flashLinearROI else {
+            throw ColorCalibrationError.insufficientWhiteReferenceSignal
+        }
+
+        return try colorCalibrationService.calibrateFromWhiteReferenceDelta(
+            ambientLinear: ambLinear,
+            flashLinear: flLinear,
+            ambientMeta: capture.ambientExposureMeta,
+            flashMeta: capture.flashExposureMeta,
+            illuminationMode: illuminationMode,
+            lightingEnvId: emptyToNil(lightingEnvIdInput)
+        )
+    }
+
     // MARK: - Multi-Angle BRDF Capture Session (Issue #3)
 
     public func resetMultiAngleSession() {

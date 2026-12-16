@@ -460,11 +460,21 @@ public enum ColorCorrectionModelType: String, Codable, Equatable, Sendable {
     case linear3x3 = "linear_3x3"
     /// Finlayson et al. (2015) degree-2 Root-Polynomial Color Correction (6 basis terms, exposure-scale invariant).
     case rootPolynomialDegree2 = "rpcc_degree_2"
+    /// Single-point neutral white/gray card diagonal white-balance calibration for isolated Torch LED delta.
+    case whiteReference1Point = "white_reference_1pt"
 
     public var featureDimension: Int {
         switch self {
-        case .linear3x3: return 3
+        case .linear3x3, .whiteReference1Point: return 3
         case .rootPolynomialDegree2: return 6
+        }
+    }
+
+    public var displayNameJa: String {
+        switch self {
+        case .linear3x3: return "3×3 CCM"
+        case .rootPolynomialDegree2: return "2次 RPCC"
+        case .whiteReference1Point: return "1点白色校正"
         }
     }
 }
@@ -473,6 +483,7 @@ public enum ColorCalibrationError: LocalizedError, Equatable, Sendable {
     case patchCountMismatch(expected: Int, actual: Int)
     case singularMatrix
     case invalidMatrixDimensions
+    case insufficientWhiteReferenceSignal
 
     public var errorDescription: String? {
         switch self {
@@ -482,6 +493,8 @@ public enum ColorCalibrationError: LocalizedError, Equatable, Sendable {
             return "校正行列の連立方程式が特異となり解けませんでした（照明・パッチ検出を確認してください）。"
         case .invalidMatrixDimensions:
             return "校正行列の次元が不正です。"
+        case .insufficientWhiteReferenceSignal:
+            return "白色基準のフラッシュ差分信号が不足または負値でした（白い紙を15〜25cmの距離で撮影してください）。"
         }
     }
 }
@@ -542,7 +555,7 @@ public struct ColorCalibrationProfile: Codable, Equatable, Sendable, Identifiabl
         let cg = max(0.0, g)
         let cb = max(0.0, b)
         switch modelType {
-        case .linear3x3:
+        case .linear3x3, .whiteReference1Point:
             return [cr, cg, cb]
         case .rootPolynomialDegree2:
             return [cr, cg, cb, sqrt(cr * cg), sqrt(cr * cb), sqrt(cg * cb)]
@@ -673,6 +686,77 @@ public struct ColorCheckerCalibrator: Sendable {
             looP95DeltaE00: round4(looP95),
             looMaxDeltaE00: round4(sortedLOO.last ?? 0.0),
             grayLinearityR2: grayR2
+        )
+    }
+
+    /// Fits a luminance-preserving diagonal white-balance 3×3 matrix from a single neutral white/gray reference
+    /// linear flash delta (`ΔR, ΔG, ΔB`), neutralizing fixed Torch LED chromaticity bias into CIE XYZ (D65).
+    /// Exposure-scale invariant: scaling `(R, G, B)` by any positive `k` maps neutral reflectors to `a*=0, b*=0`.
+    public func calibrateFromWhiteReference(
+        deltaR: Double,
+        deltaG: Double,
+        deltaB: Double,
+        illuminationMode: IlluminationMode = .torchPulse,
+        lightingEnvId: String? = nil
+    ) throws -> ColorCalibrationProfile {
+        guard deltaR > 1e-4, deltaG > 1e-4, deltaB > 1e-4 else {
+            throw ColorCalibrationError.insufficientWhiteReferenceSignal
+        }
+
+        let yRef = 0.2126 * deltaR + 0.7152 * deltaG + 0.0722 * deltaB
+        guard yRef > 1e-4 else {
+            throw ColorCalibrationError.insufficientWhiteReferenceSignal
+        }
+
+        let gains = [yRef / deltaR, yRef / deltaG, yRef / deltaB]
+        let srgbToXYZ: [[Double]] = [
+            [0.4124564, 0.3575761, 0.1804375],
+            [0.2126729, 0.7151522, 0.0721750],
+            [0.0193339, 0.1191920, 0.9503041]
+        ]
+
+        let matrixRows = (0..<3).map { row in
+            (0..<3).map { col in
+                srgbToXYZ[row][col] * gains[col]
+            }
+        }
+
+        let profile = ColorCalibrationProfile(
+            illuminationMode: illuminationMode,
+            lightingEnvId: lightingEnvId,
+            modelType: .whiteReference1Point,
+            matrixRows: matrixRows,
+            ridgeLambda: 0.0,
+            trainMeanDeltaE00: 0.0,
+            trainMaxDeltaE00: 0.0,
+            looMeanDeltaE00: 0.0,
+            looP95DeltaE00: 0.0,
+            looMaxDeltaE00: 0.0,
+            grayLinearityR2: 1.0
+        )
+
+        // Verify residual neutral error on the reference itself
+        let measuredLab = profile.applyToLab(linearR: deltaR, linearG: deltaG, linearB: deltaB)
+        let targetLab = colorimetry.xyzToLab(
+            CIEXYZ(x: CIEXYZ.d65White.x * yRef, y: CIEXYZ.d65White.y * yRef, z: CIEXYZ.d65White.z * yRef),
+            white: .d65White
+        )
+        let residual = round4(colorimetry.deltaE2000(measuredLab, targetLab))
+
+        return ColorCalibrationProfile(
+            profileId: profile.profileId,
+            createdAt: profile.createdAt,
+            illuminationMode: illuminationMode,
+            lightingEnvId: lightingEnvId,
+            modelType: .whiteReference1Point,
+            matrixRows: matrixRows,
+            ridgeLambda: 0.0,
+            trainMeanDeltaE00: residual,
+            trainMaxDeltaE00: residual,
+            looMeanDeltaE00: residual,
+            looP95DeltaE00: residual,
+            looMaxDeltaE00: residual,
+            grayLinearityR2: 1.0
         )
     }
 

@@ -491,3 +491,47 @@ func testAdaptiveTorchAndSensorROIMapping() {
     #expect(abs(mappedSmall2x.height - 0.09) < 1e-6)
     #expect(ROIRectNormalized.smallCenter.scaledForUncroppedSensor(zoomFactor: 1.0) == .smallCenter)
 }
+
+@Test("Exp 2: Single-point white-reference calibration neutralizes tinted Torch LED and preserves scale invariance")
+func testWhiteReference1PointCalibration() throws {
+    let calibrator = ColorCheckerCalibrator()
+    // Simulated warm/magenta-biased Torch LED reflection off neutral white paper
+    let profile = try calibrator.calibrateFromWhiteReference(
+        deltaR: 0.28,
+        deltaG: 0.22,
+        deltaB: 0.14,
+        illuminationMode: .torchPulse,
+        lightingEnvId: "fluorescent_1"
+    )
+    #expect(profile.modelType == .whiteReference1Point)
+    #expect(profile.trainMeanDeltaE00 < 0.01)
+
+    // Neutral reflector at any scale (0.5x, 1.0x, 2.0x) maps to exact a*=0, b*=0
+    for scale in [0.5, 1.0, 2.0] {
+        let lab = profile.applyToLab(
+            linearR: 0.28 * scale,
+            linearG: 0.22 * scale,
+            linearB: 0.14 * scale
+        )
+        #expect(abs(lab.a) < 0.05)
+        #expect(abs(lab.b) < 0.05)
+        #expect(lab.chroma < 0.05)
+    }
+
+    // Copper reflector (R=0.80, G=0.45, B=0.25) under same biased Torch LED recovers exact ideal D65 copper Lab
+    let cuLab = profile.applyToLab(
+        linearR: 0.28 * 0.80,
+        linearG: 0.22 * 0.45,
+        linearB: 0.14 * 0.25
+    )
+    let yRef = 0.2126 * 0.28 + 0.7152 * 0.22 + 0.0722 * 0.14
+    let idealCuLab = ColorimetryEngine().computeLabFromLinearTriplet(
+        r: yRef * 0.80,
+        g: yRef * 0.45,
+        b: yRef * 0.25
+    )
+    #expect(ColorimetryEngine().deltaE2000(cuLab, idealCuLab) < 0.05)
+    #expect(cuLab.a > 8.0)
+    #expect(cuLab.b > 10.0)
+    #expect(cuLab.hueAngleDegrees >= 25.0 && cuLab.hueAngleDegrees <= 65.0)
+}

@@ -689,6 +689,10 @@ public final class CameraCaptureService: NSObject, ObservableObject {
         rawFilter.sharpnessAmount = 0.0
         rawFilter.exposure = 0.0
         rawFilter.baselineExposure = 0.0
+        // Lock CIRAWFilter white balance to a constant D55 reference so per-shot Auto-WB (`AsShotNeutral`)
+        // never shifts linear RGB channel gains across different backgrounds (warm wood vs dark steel).
+        rawFilter.neutralTemperature = 5500.0
+        rawFilter.neutralTint = 0.0
 
         guard let outputImage = rawFilter.outputImage else { return nil }
         let extent = outputImage.extent

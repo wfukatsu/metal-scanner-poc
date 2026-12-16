@@ -393,12 +393,18 @@ public struct CaptureView: View {
                     viewModel.showCalibrationSheet = true
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
-                        Label("ColorChecker 校正", systemImage: "checkerboard.rectangle")
+                        Label("色校正（白紙/チャート）", systemImage: "checkerboard.rectangle")
                             .font(.caption.bold())
                         if let prof = calibrationService.activeProfile {
-                            Text(String(format: "済 (ΔE00 %.2f)", prof.looMeanDeltaE00))
-                                .font(.caption2)
-                                .foregroundStyle(.green)
+                            if prof.modelType == .whiteReference1Point {
+                                Text("1点白色校正済")
+                                    .font(.caption2)
+                                    .foregroundStyle(.green)
+                            } else {
+                                Text(String(format: "済 (ΔE00 %.2f)", prof.looMeanDeltaE00))
+                                    .font(.caption2)
+                                    .foregroundStyle(.green)
+                            }
                         } else {
                             Text("未校正（任意）")
                                 .font(.caption2)

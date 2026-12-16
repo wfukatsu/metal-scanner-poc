@@ -70,6 +70,44 @@ public final class ColorCalibrationService: ObservableObject {
         }
     }
 
+    /// Fits and persists a single-point white/gray card calibration profile from an isolated Torch/Flash linear delta,
+    /// neutralizing the Torch LED chromaticity bias under fixed-WB linear DNG decoding.
+    @discardableResult
+    public func calibrateFromWhiteReferenceDelta(
+        ambientLinear: LinearRGBImageBuffer,
+        flashLinear: LinearRGBImageBuffer,
+        ambientMeta: RawExposureMetadata? = nil,
+        flashMeta: RawExposureMetadata? = nil,
+        illuminationMode: IlluminationMode = .torchPulse,
+        lightingEnvId: String? = nil
+    ) throws -> ColorCalibrationProfile {
+        do {
+            let processor = RawRadiometricProcessor()
+            let ambStats = try processor.computeLinearStats(from: ambientLinear)
+            let flStats = try processor.computeLinearStats(from: flashLinear)
+            let delta = processor.computeLinearFlashDelta(
+                ambientStats: ambStats,
+                flashStats: flStats,
+                ambientMeta: ambientMeta,
+                flashMeta: flashMeta
+            )
+            let profile = try calibrator.calibrateFromWhiteReference(
+                deltaR: delta.deltaR,
+                deltaG: delta.deltaG,
+                deltaB: delta.deltaB,
+                illuminationMode: illuminationMode,
+                lightingEnvId: lightingEnvId
+            )
+            self.activeProfile = profile
+            self.lastCalibrationError = nil
+            persistProfile(profile)
+            return profile
+        } catch {
+            self.lastCalibrationError = error.localizedDescription
+            throw error
+        }
+    }
+
     public func clearProfile() {
         activeProfile = nil
         lastCalibrationError = nil
