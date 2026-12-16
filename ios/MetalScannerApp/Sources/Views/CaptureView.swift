@@ -159,7 +159,11 @@ public struct CaptureView: View {
         case .authorized:
             VStack(spacing: 8) {
                 ZStack {
-                    CameraPreviewView(previewLayer: camera.previewLayer, roi: viewModel.activeROIRect)
+                    CameraPreviewView(
+                        previewLayer: camera.previewLayer,
+                        roi: viewModel.activeROIRect,
+                        previewZoomFactor: camera.zoomFactor
+                    )
                         .frame(height: 270)
 
                 VStack {

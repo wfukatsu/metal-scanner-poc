@@ -10,22 +10,27 @@ public struct CameraPreviewView: View {
     public let previewLayer: AVCaptureVideoPreviewLayer
     public let roi: ROIRectNormalized
     public let showROIOverlay: Bool
+    public let previewZoomFactor: CGFloat
     @State private var isVisible = false
 
     public init(
         previewLayer: AVCaptureVideoPreviewLayer,
         roi: ROIRectNormalized = .defaultCenter,
-        showROIOverlay: Bool = true
+        showROIOverlay: Bool = true,
+        previewZoomFactor: CGFloat = 1.0
     ) {
         self.previewLayer = previewLayer
         self.roi = roi
         self.showROIOverlay = showROIOverlay
+        self.previewZoomFactor = max(1.0, previewZoomFactor)
     }
 
     public var body: some View {
         GeometryReader { geometry in
             ZStack {
                 SharedPreviewLayerHostView(previewLayer: previewLayer, isVisible: isVisible)
+                    .scaleEffect(previewZoomFactor)
+                    .clipped()
 
                 if showROIOverlay {
                     let roiWidth = geometry.size.width * roi.width

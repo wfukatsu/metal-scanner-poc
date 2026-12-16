@@ -69,6 +69,7 @@ public final class ScannerAppViewModel: ObservableObject {
 
     public func setCameraZoomFactor(_ factor: CGFloat) {
         cameraService.setZoomFactor(factor)
+        setupLiveFramePipeline()
     }
 
     // Multi-angle BRDF session state (Issue #3)
@@ -217,7 +218,8 @@ public final class ScannerAppViewModel: ObservableObject {
 
     private func setupLiveFramePipeline() {
         let gate = self.liveInferenceGate
-        cameraService.setLiveFrameHandler(roi: activeROIRect, minInterval: 0.45) { [weak self] roiImage in
+        let sensorROI = activeROIRect.scaledForUncroppedSensor(zoomFactor: Double(cameraService.zoomFactor))
+        cameraService.setLiveFrameHandler(roi: sensorROI, minInterval: 0.45) { [weak self] roiImage in
             guard gate.tryEnter() else { return }
             Task { @MainActor [weak self] in
                 defer { gate.leave() }

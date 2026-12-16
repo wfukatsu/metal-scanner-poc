@@ -84,23 +84,10 @@ public final class CameraCaptureService: NSObject, ObservableObject {
     @Published public private(set) var lastConstraints: [String] = []
     @Published public private(set) var setupErrorMessage: String? = nil
 
-    /// Updates digital/optical-crop zoom factor safely on the active rear capture device.
+    /// Updates software/sensor-crop zoom factor (`1.0...4.0`) without mutating `device.videoZoomFactor`.
+    /// Keeping hardware `videoZoomFactor == 1.0` ensures iOS AVFoundation always permits Bayer RAW DNG capture.
     public func setZoomFactor(_ target: CGFloat) {
-        let clampedTarget = max(1.0, min(target, 4.0))
-        guard let device = videoDevice else {
-            zoomFactor = clampedTarget
-            return
-        }
-        do {
-            try device.lockForConfiguration()
-            defer { device.unlockForConfiguration() }
-            let maxAllowed = min(CGFloat(4.0), device.activeFormat.videoMaxZoomFactor)
-            let applied = max(1.0, min(clampedTarget, maxAllowed))
-            device.videoZoomFactor = applied
-            zoomFactor = applied
-        } catch {
-            // Keep previous zoom factor if device configuration lock fails
-        }
+        zoomFactor = max(1.0, min(target, 4.0))
     }
 
     public override init() {
@@ -311,7 +298,7 @@ public final class CameraCaptureService: NSObject, ObservableObject {
         // 1. Lock exposure, WB, focus as much as possible and record any constraints (FR-03)
         let lockResult = lockCameraParameters(device: device)
         let useRaw = preferBayerRAWCapture && bayerRawPixelFormat != nil
-        let effectiveZoom = Double(max(1.0, device.videoZoomFactor))
+        let effectiveZoom = Double(max(1.0, zoomFactor))
         let sensorROI = roi.scaledForUncroppedSensor(zoomFactor: effectiveZoom)
 
         // 2. Capture ambient photo (flash OFF)
@@ -452,8 +439,9 @@ public final class CameraCaptureService: NSObject, ObservableObject {
         self.lastConstraints = constraints
 
         // 4. Normalize orientation, crop central ROI, resize to bounded JPEG (NFR-03: send ROI only)
-        let ambientROI = try extractNormalizedROI(from: ambientCapture.jpegData, roi: roi)
-        let flashROI = try extractNormalizedROI(from: flashCapture.jpegData, roi: roi)
+        // Because hardware `videoZoomFactor` stays 1.0 for Bayer RAW compatibility, both JPEG and DNG use `sensorROI`.
+        let ambientROI = try extractNormalizedROI(from: ambientCapture.jpegData, roi: sensorROI)
+        let flashROI = try extractNormalizedROI(from: flashCapture.jpegData, roi: sensorROI)
 
         return DualCaptureOutput(
             ambientROIImage: ambientROI.cgImage,
@@ -622,7 +610,10 @@ public final class CameraCaptureService: NSObject, ObservableObject {
         let gains = device.deviceWhiteBalanceGains
         let wbArray = [Double(gains.redGain), Double(gains.greenGain), Double(gains.blueGain)]
 
-        if useBayerRAW, let rawFormat = bayerRawPixelFormat {
+        let liveRawFormat = photoOutput.availableRawPhotoPixelFormatTypes.first(where: {
+            AVCapturePhotoOutput.isBayerRAWPixelFormat($0)
+        })
+        if useBayerRAW, let rawFormat = liveRawFormat, device.videoZoomFactor <= 1.001 {
             let settings = AVCapturePhotoSettings(
                 rawPixelFormatType: rawFormat,
                 processedFormat: [AVVideoCodecKey: AVVideoCodecType.jpeg]
