@@ -10,6 +10,7 @@ public struct CameraPreviewView: View {
     public let previewLayer: AVCaptureVideoPreviewLayer
     public let roi: ROIRectNormalized
     public let showROIOverlay: Bool
+    @State private var isVisible = false
 
     public init(
         previewLayer: AVCaptureVideoPreviewLayer,
@@ -24,7 +25,7 @@ public struct CameraPreviewView: View {
     public var body: some View {
         GeometryReader { geometry in
             ZStack {
-                SharedPreviewLayerHostView(previewLayer: previewLayer)
+                SharedPreviewLayerHostView(previewLayer: previewLayer, isVisible: isVisible)
 
                 if showROIOverlay {
                     let roiWidth = geometry.size.width * roi.width
@@ -54,6 +55,12 @@ public struct CameraPreviewView: View {
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 14))
+        .onAppear {
+            isVisible = true
+        }
+        .onDisappear {
+            isVisible = false
+        }
     }
 }
 
@@ -77,66 +84,131 @@ private struct ROICutoutShape: Shape {
 
 private struct SharedPreviewLayerHostView: UIViewRepresentable {
     let previewLayer: AVCaptureVideoPreviewLayer
+    let isVisible: Bool
 
     func makeUIView(context: Context) -> PreviewHostContainerView {
         let view = PreviewHostContainerView()
-        view.attach(previewLayer: previewLayer)
+        view.configure(previewLayer: previewLayer, isVisible: isVisible)
         return view
     }
 
     func updateUIView(_ uiView: PreviewHostContainerView, context: Context) {
-        if uiView.window != nil {
-            uiView.attach(previewLayer: previewLayer)
-        }
+        uiView.configure(previewLayer: previewLayer, isVisible: isVisible)
     }
 
     static func dismantleUIView(_ uiView: PreviewHostContainerView, coordinator: ()) {
-        uiView.detachIfOwned()
+        uiView.releaseOwnership()
+    }
+}
+
+/// LIFO ownership stack preventing multiple mounted `PreviewHostContainerView`s
+/// (e.g., sheets over `CaptureView`, or inactive tabs in `TabView`) from stealing
+/// the shared `AVCaptureVideoPreviewLayer` in `layoutSubviews()` and causing an
+/// infinite Core Animation layout loop (`0x8BADF00D`).
+@MainActor
+private final class PreviewLayerOwnershipRegistry {
+    static let shared = PreviewLayerOwnershipRegistry()
+
+    private struct WeakHost {
+        weak var view: PreviewHostContainerView?
+    }
+
+    private var stacks: [ObjectIdentifier: [WeakHost]] = [:]
+
+    func claim(host: PreviewHostContainerView, for previewLayer: AVCaptureVideoPreviewLayer) {
+        let key = ObjectIdentifier(previewLayer)
+        var stack = (stacks[key] ?? []).filter { $0.view != nil && $0.view !== host }
+        stack.append(WeakHost(view: host))
+        stacks[key] = stack
+        syncAttachment(for: previewLayer)
+    }
+
+    func release(host: PreviewHostContainerView, for previewLayer: AVCaptureVideoPreviewLayer) {
+        let key = ObjectIdentifier(previewLayer)
+        var stack = (stacks[key] ?? []).filter { $0.view != nil && $0.view !== host }
+        stacks[key] = stack
+        if stack.isEmpty {
+            if previewLayer.superlayer === host.layer {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                previewLayer.removeFromSuperlayer()
+                CATransaction.commit()
+            }
+        } else {
+            syncAttachment(for: previewLayer)
+        }
+    }
+
+    private func syncAttachment(for previewLayer: AVCaptureVideoPreviewLayer) {
+        let key = ObjectIdentifier(previewLayer)
+        let alive = (stacks[key] ?? []).compactMap(\.view)
+        stacks[key] = alive.map(WeakHost.init)
+
+        guard let target = alive.last(where: { $0.window != nil && $0.isVisibilityClaimed }) else {
+            return
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if previewLayer.superlayer !== target.layer {
+            target.layer.insertSublayer(previewLayer, at: 0)
+        }
+        if target.bounds.width > 0 && target.bounds.height > 0 && previewLayer.frame != target.bounds {
+            previewLayer.frame = target.bounds
+        }
+        CATransaction.commit()
     }
 }
 
 private final class PreviewHostContainerView: UIView {
     private weak var hostedLayer: AVCaptureVideoPreviewLayer?
+    private(set) var isVisibilityClaimed: Bool = false
 
-    func attach(previewLayer: AVCaptureVideoPreviewLayer) {
+    func configure(previewLayer: AVCaptureVideoPreviewLayer, isVisible: Bool) {
+        let layerChanged = hostedLayer !== previewLayer
+        if layerChanged, let previous = hostedLayer {
+            PreviewLayerOwnershipRegistry.shared.release(host: self, for: previous)
+        }
         hostedLayer = previewLayer
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        if previewLayer.superlayer !== self.layer {
-            self.layer.insertSublayer(previewLayer, at: 0)
+
+        if isVisible != isVisibilityClaimed || (isVisible && layerChanged) {
+            isVisibilityClaimed = isVisible
+            if isVisible {
+                if window != nil {
+                    PreviewLayerOwnershipRegistry.shared.claim(host: self, for: previewLayer)
+                }
+            } else {
+                PreviewLayerOwnershipRegistry.shared.release(host: self, for: previewLayer)
+            }
         }
-        if previewLayer.frame != self.bounds && self.bounds.width > 0 && self.bounds.height > 0 {
-            previewLayer.frame = self.bounds
-        }
-        CATransaction.commit()
     }
 
-    func detachIfOwned() {
-        if let hosted = hostedLayer, hosted.superlayer === self.layer {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            hosted.removeFromSuperlayer()
-            CATransaction.commit()
+    func releaseOwnership() {
+        isVisibilityClaimed = false
+        if let hosted = hostedLayer {
+            PreviewLayerOwnershipRegistry.shared.release(host: self, for: hosted)
         }
         hostedLayer = nil
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window != nil, let hosted = hostedLayer {
-            attach(previewLayer: hosted)
+        guard let hosted = hostedLayer else { return }
+        if window != nil && isVisibilityClaimed {
+            PreviewLayerOwnershipRegistry.shared.claim(host: self, for: hosted)
+        } else if window == nil {
+            PreviewLayerOwnershipRegistry.shared.release(host: self, for: hosted)
         }
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        guard let hosted = hostedLayer, window != nil else { return }
+        // Never reparent `hostedLayer` inside `layoutSubviews()` — only resize if we already own it.
+        guard let hosted = hostedLayer, hosted.superlayer === self.layer else { return }
+        guard bounds.width > 0, bounds.height > 0, hosted.frame != bounds else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if hosted.superlayer !== self.layer {
-            self.layer.insertSublayer(hosted, at: 0)
-        }
-        hosted.frame = self.bounds
+        hosted.frame = bounds
         CATransaction.commit()
     }
 }

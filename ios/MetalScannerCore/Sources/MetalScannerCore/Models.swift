@@ -84,6 +84,25 @@ public struct ROIRectNormalized: Codable, Equatable, Sendable {
 
     /// Default centered 35% square ROI.
     public static let defaultCenter = ROIRectNormalized(x: 0.325, y: 0.325, width: 0.35, height: 0.35)
+
+    /// Compact centered 18% square ROI for small specimens (coins, fasteners, narrow bars).
+    public static let smallCenter = ROIRectNormalized(x: 0.41, y: 0.41, width: 0.18, height: 0.18)
+
+    /// Maps a preview/JPEG ROI captured at digital `zoomFactor` back to the uncropped 1× Bayer RAW sensor FOV.
+    public func scaledForUncroppedSensor(zoomFactor: Double) -> ROIRectNormalized {
+        let z = max(1.0, zoomFactor)
+        guard z > 1.0001 else { return self }
+        let w = width / z
+        let h = height / z
+        let cx = 0.5 + (x + width * 0.5 - 0.5) / z
+        let cy = 0.5 + (y + height * 0.5 - 0.5) / z
+        return ROIRectNormalized(
+            x: max(0.0, min(1.0 - w, cx - w * 0.5)),
+            y: max(0.0, min(1.0 - h, cy - h * 0.5)),
+            width: w,
+            height: h
+        )
+    }
 }
 
 public struct ScanImages: Codable, Equatable, Sendable {

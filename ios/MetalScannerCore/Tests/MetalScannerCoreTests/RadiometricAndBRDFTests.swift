@@ -442,3 +442,52 @@ func testDNGDirectBayerParserRoundTrip() throws {
         #expect(abs(first.b - 0.14) < 0.001)
     }
 }
+
+@Test("PR #10: Adaptive Torch saturation guard and zoom-aware DNG sensor ROI mapping")
+func testAdaptiveTorchAndSensorROIMapping() {
+    let processor = RawRadiometricProcessor()
+
+    // Heavy close-range clipping steps down aggressively to 0.04
+    let stepDownHeavy = processor.recommendedRetryTorchLevel(
+        currentLevel: 0.20,
+        flashClippedRatio: 0.96,
+        flashContributionRatio: -1.0
+    )
+    #expect(stepDownHeavy == 0.04)
+
+    // Moderate clipping steps down moderately
+    let stepDownMid = processor.recommendedRetryTorchLevel(
+        currentLevel: 0.20,
+        flashClippedRatio: 0.30,
+        flashContributionRatio: 2.0
+    )
+    #expect(stepDownMid != nil && stepDownMid! < 0.10)
+
+    // Low flash contribution with no clipping boosts Torch level
+    let boost = processor.recommendedRetryTorchLevel(
+        currentLevel: 0.20,
+        flashClippedRatio: 0.0,
+        flashContributionRatio: 0.08
+    )
+    #expect(boost != nil && boost! >= 0.60)
+
+    // Healthy linear sweet spot needs no retry
+    let sweetSpot = processor.recommendedRetryTorchLevel(
+        currentLevel: 0.20,
+        flashClippedRatio: 0.02,
+        flashContributionRatio: 2.5
+    )
+    #expect(sweetSpot == nil)
+
+    // Zoom-aware DNG sensor ROI mapping preserves center and shrinks width/height by 1/zoom
+    let mappedDefault2x = ROIRectNormalized.defaultCenter.scaledForUncroppedSensor(zoomFactor: 2.0)
+    #expect(abs(mappedDefault2x.width - 0.175) < 1e-6)
+    #expect(abs(mappedDefault2x.height - 0.175) < 1e-6)
+    #expect(abs((mappedDefault2x.x + mappedDefault2x.width * 0.5) - 0.5) < 1e-6)
+    #expect(abs((mappedDefault2x.y + mappedDefault2x.height * 0.5) - 0.5) < 1e-6)
+
+    let mappedSmall2x = ROIRectNormalized.smallCenter.scaledForUncroppedSensor(zoomFactor: 2.0)
+    #expect(abs(mappedSmall2x.width - 0.09) < 1e-6)
+    #expect(abs(mappedSmall2x.height - 0.09) < 1e-6)
+    #expect(ROIRectNormalized.smallCenter.scaledForUncroppedSensor(zoomFactor: 1.0) == .smallCenter)
+}

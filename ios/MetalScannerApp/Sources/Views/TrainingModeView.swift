@@ -157,7 +157,7 @@ public struct TrainingModeView: View {
         case .authorized:
             VStack(spacing: 8) {
                 ZStack(alignment: .bottomLeading) {
-                    CameraPreviewView(previewLayer: camera.previewLayer, roi: .defaultCenter)
+                    CameraPreviewView(previewLayer: camera.previewLayer, roi: viewModel.activeROIRect)
                         .frame(height: 250)
 
                     HStack(spacing: 8) {
