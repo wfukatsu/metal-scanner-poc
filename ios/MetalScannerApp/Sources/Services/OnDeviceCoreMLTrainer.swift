@@ -389,7 +389,7 @@ public final class OnDeviceCoreMLTrainer: ObservableObject {
             do {
                 // Single Vision FeaturePrint pass on Apple Neural Engine for fast real-time HUD (~15-30ms)
                 let ambientEmb = try service.extractEmbedding(from: ambientROI)
-                let vector = try builder.build(
+                let vector = try builder.buildV2(
                     ambientVisionEmbedding: ambientEmb,
                     flashVisionEmbedding: ambientEmb,
                     features: ambientFeatures
@@ -436,8 +436,13 @@ public final class OnDeviceCoreMLTrainer: ObservableObject {
         if metadata.isTrained && FileManager.default.fileExists(atPath: updatedModelURL.path) {
             let config = MLModelConfiguration()
             config.computeUnits = .all
-            self.loadedModel = try? MLModel(contentsOf: updatedModelURL, configuration: config)
-            if self.loadedModel == nil {
+            if let model = try? MLModel(contentsOf: updatedModelURL, configuration: config),
+               let shape = model.modelDescription.inputDescriptionsByName["features"]?.multiArrayConstraint?.shape,
+               shape.first?.intValue == MultimodalFeatureVectorBuilder.totalDimensionV2 {
+                self.loadedModel = model
+            } else {
+                // Legacy 1,552-dim model on disk: require a quick re-train on auto-migrated 1,568-dim vectors
+                self.loadedModel = nil
                 self.metadata.isTrained = false
             }
         } else if metadata.isTrained {
@@ -504,7 +509,7 @@ private struct CoreMLUpdateOutcome: Sendable {
 /// never trigger Swift 6 main-actor isolation assertions.
 private enum CoreMLUpdateRunner {
     static func makeFeatureMultiArray(from vector: [Float]) throws -> MLMultiArray {
-        let dim = MultimodalFeatureVectorBuilder.totalDimension
+        let dim = MultimodalFeatureVectorBuilder.totalDimensionV2
         guard vector.count == dim else {
             throw MultimodalFeatureVectorError.invalidEmbeddingDimension(expected: dim, actual: vector.count)
         }
@@ -525,10 +530,15 @@ private enum CoreMLUpdateRunner {
         onEpochEnd: @escaping @Sendable (Int, Double?) -> Void
     ) async throws -> CoreMLUpdateOutcome {
         try await Task.detached(priority: .userInitiated) {
+            let builder = MultimodalFeatureVectorBuilder()
             var providers: [MLFeatureProvider] = []
             providers.reserveCapacity(samples.count)
             for sample in samples {
-                let arr = try makeFeatureMultiArray(from: sample.featureVector)
+                let migratedVec = try builder.migrateToV2(
+                    vector: sample.featureVector,
+                    features: sample.features
+                )
+                let arr = try makeFeatureMultiArray(from: migratedVec)
                 let provider = try MLDictionaryFeatureProvider(dictionary: [
                     "features": MLFeatureValue(multiArray: arr),
                     "materialClass": MLFeatureValue(string: sample.label.rawValue)

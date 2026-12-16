@@ -368,3 +368,65 @@ func testExtendedFeatureVectorAndJSONRoundTrip() throws {
     #expect(decoded.provenance?.lightingEnvId == "factory_led_A")
     #expect(decoded.provenance?.alloyGrade == "C1100")
 }
+
+@Test("A-1: MultimodalFeatureVectorBuilder migrates legacy 1552-dim v1 vectors to 1568-dim v2 preserving Vision prefix")
+func testMigrateV1VectorToV2() throws {
+    let extractor = FeatureExtractor()
+    let srgb = try RGBAImageBuffer.solid(r: 180, g: 130, b: 90)
+    let ambLin = try LinearRGBImageBuffer.solid(width: 8, height: 8, r: 0.2, g: 0.15, b: 0.10)
+    let flLin = try LinearRGBImageBuffer.solid(width: 8, height: 8, r: 0.55, g: 0.30, b: 0.15)
+    let rawFeat = try extractor.extractRawRadiometricFeatures(ambientLinear: ambLin, flashLinear: flLin)
+    let features = try extractor.extractFeatures(
+        ambient: srgb,
+        flash: srgb,
+        magneticField: .measured(baseline: 45.0, specimen: 60.0),
+        rawRadiometric: rawFeat
+    )
+
+    let builder = MultimodalFeatureVectorBuilder()
+    let ambEmb = (0..<768).map { Float($0 % 7) * 0.1 }
+    let flEmb = (0..<768).map { Float(($0 + 3) % 7) * 0.1 }
+    let v1 = try builder.build(ambientVisionEmbedding: ambEmb, flashVisionEmbedding: flEmb, features: features)
+    let v2Direct = try builder.buildV2(ambientVisionEmbedding: ambEmb, flashVisionEmbedding: flEmb, features: features)
+    let v2Migrated = try builder.migrateToV2(vector: v1, features: features)
+
+    #expect(v1.count == 1552)
+    #expect(v2Migrated.count == 1568)
+    #expect(v2Migrated == v2Direct)
+    // Idempotent when already 1568-dim
+    #expect(try builder.migrateToV2(vector: v2Direct, features: features) == v2Direct)
+}
+
+@Test("A-2: DNGDirectBayerParser round-trips uncompressed 16-bit Bayer DNG across all CFA patterns")
+func testDNGDirectBayerParserRoundTrip() throws {
+    let parser = DNGDirectBayerParser()
+    let linearizer = BayerLinearizer()
+
+    for pattern in [BayerPattern.rggb, .bggr, .grbg, .gbrg] {
+        let original = try BayerRawBuffer.uniform(
+            width: 16,
+            height: 12,
+            pattern: pattern,
+            linearR: 0.55,
+            linearG: 0.32,
+            linearB: 0.14,
+            blackLevel: 512.0,
+            whiteLevel: 16383.0
+        )
+        let dngData = parser.encodeUncompressedBayerDNG(buffer: original)
+        let parsed = try parser.parseBayerBuffer(from: dngData)
+
+        #expect(parsed.width == 16)
+        #expect(parsed.height == 12)
+        #expect(parsed.pattern == pattern)
+        #expect(parsed.samples == original.samples)
+        #expect(parsed.blackLevel == original.blackLevel)
+        #expect(parsed.whiteLevel == original.whiteLevel)
+
+        let lin = try linearizer.superPixelLinearize(buffer: parsed)
+        let first = try #require(lin.pixels.first)
+        #expect(abs(first.r - 0.55) < 0.001)
+        #expect(abs(first.g - 0.32) < 0.001)
+        #expect(abs(first.b - 0.14) < 0.001)
+    }
+}

@@ -168,6 +168,58 @@ class TestRawCalibrationAndSelectiveEval(unittest.TestCase):
             self.assertIn("Exp0_sRGB", ab_text)
             self.assertIn("Exp5_RAW_Lab_BRDF", ab_text)
 
+    def test_direct_bayer_dng_roundtrip_and_cli_colorchecker_calibration(self) -> None:
+        # Build a synthetic 4x6 ColorChecker uncompressed 16-bit RGGB Bayer DNG (48x32 raw -> 24x16 superpixels)
+        refs = raw_cal.reference_patches_d65()
+        w, h = 48, 32  # 6 cols * 8 raw px, 4 rows * 8 raw px
+        bl = 512.0
+        wl = 16383.0
+        span = wl - bl
+        samples = [0] * (w * h)
+
+        for row in range(4):
+            for col in range(6):
+                patch_idx = row * 6 + col
+                _, xyz, _ = refs[patch_idx]
+                r0, g0, b0 = raw_cal.xyz_d65_to_linear_srgb(xyz)
+                r0, g0, b0 = max(0.005, min(0.95, r0)), max(0.005, min(0.95, g0)), max(0.005, min(0.95, b0))
+                rq = int(round(bl + r0 * span))
+                gq = int(round(bl + g0 * span))
+                bq = int(round(bl + b0 * span))
+                for py in range(row * 8, (row + 1) * 8, 2):
+                    for px in range(col * 8, (col + 1) * 8, 2):
+                        samples[py * w + px] = rq
+                        samples[py * w + px + 1] = gq
+                        samples[(py + 1) * w + px] = gq
+                        samples[(py + 1) * w + px + 1] = bq
+
+        img = raw_cal.BayerDNGImage(
+            width=w,
+            height=h,
+            pattern="rggb",
+            samples=samples,
+            black_level=(bl, bl, bl, bl),
+            white_level=wl,
+        )
+        dng_bytes = raw_cal.encode_uncompressed_bayer_dng(img)
+        parsed = raw_cal.read_bayer_dng_bytes(dng_bytes)
+        self.assertEqual(parsed.width, w)
+        self.assertEqual(parsed.height, h)
+        self.assertEqual(parsed.pattern, "rggb")
+        self.assertEqual(parsed.samples, samples)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            dng_path = tdir / "chart.dng"
+            out_json = tdir / "profile.json"
+            dng_path.write_bytes(dng_bytes)
+            rc = raw_cal.main([str(dng_path), "--output", str(out_json)])
+            self.assertEqual(rc, 0)
+            prof = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(prof["model_type"], "rpcc_degree_2")
+            self.assertLess(prof["loo_mean_delta_e00"], 0.5)
+            self.assertGreater(prof["gray_linearity_r2"], 0.999)
+
 
 if __name__ == "__main__":
     unittest.main()

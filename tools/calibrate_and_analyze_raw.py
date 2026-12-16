@@ -12,6 +12,7 @@ import argparse
 import json
 import math
 import statistics
+import struct
 import sys
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -394,11 +395,310 @@ def evaluate_illumination_repeatability(
     }
 
 
+# ---- Direct Uncompressed DNG Bayer Parser & Optional rawpy Bridge (Issue #6) ----
+
+@dataclass(frozen=True)
+class BayerDNGImage:
+    width: int
+    height: int
+    pattern: str  # "rggb" | "bggr" | "grbg" | "gbrg"
+    samples: list[int]
+    black_level: tuple[float, float, float, float]
+    white_level: float
+
+
+def encode_uncompressed_bayer_dng(img: BayerDNGImage) -> bytes:
+    """Encodes a BayerDNGImage into a valid little-endian uncompressed 16-bit Bayer DNG."""
+    cfa_map = {
+        "rggb": (0, 1, 1, 2),
+        "bggr": (2, 1, 1, 0),
+        "grbg": (1, 0, 2, 1),
+        "gbrg": (1, 2, 0, 1),
+    }
+    if img.pattern not in cfa_map:
+        raise ValueError(f"Unsupported Bayer pattern: {img.pattern}")
+    cfa = cfa_map[img.pattern]
+    entry_count = 15
+    header_size = 8
+    ifd_size = 2 + entry_count * 12 + 4
+    bl_offset = header_size + ifd_size
+    px_offset = bl_offset + 16
+    px_bytes = len(img.samples) * 2
+
+    def pack4(b: tuple[int, int, int, int]) -> int:
+        return b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)
+
+    entries = [
+        (254, 4, 1, 0),
+        (256, 4, 1, img.width),
+        (257, 4, 1, img.height),
+        (258, 3, 1, 16),
+        (259, 3, 1, 1),
+        (262, 3, 1, 32803),
+        (273, 4, 1, px_offset),
+        (277, 3, 1, 1),
+        (278, 4, 1, img.height),
+        (279, 4, 1, px_bytes),
+        (33421, 3, 2, 2 | (2 << 16)),
+        (33422, 1, 4, pack4(cfa)),
+        (50706, 1, 4, pack4((1, 4, 0, 0))),
+        (50714, 4, 4, bl_offset),
+        (50717, 4, 1, int(round(img.white_level))),
+    ]
+
+    buf = bytearray()
+    buf.extend(b"II")
+    buf.extend(struct.pack("<HI", 42, header_size))
+    buf.extend(struct.pack("<H", entry_count))
+    for tag, typ, cnt, val in entries:
+        buf.extend(struct.pack("<HHII", tag, typ, cnt, val))
+    buf.extend(struct.pack("<I", 0))
+    for bl in img.black_level:
+        buf.extend(struct.pack("<I", max(0, int(round(bl)))))
+    buf.extend(struct.pack(f"<{len(img.samples)}H", *img.samples))
+    return bytes(buf)
+
+
+def read_bayer_dng_bytes(data: bytes) -> BayerDNGImage:
+    """Zero-dependency TIFF/DNG parser matching Swift's `DNGDirectBayerParser` bit-for-bit."""
+    if len(data) < 8:
+        raise ValueError("Invalid TIFF/DNG header")
+    if data[:2] == b"II":
+        endian = "<"
+    elif data[:2] == b"MM":
+        endian = ">"
+    else:
+        raise ValueError("Invalid TIFF byte order marker")
+
+    magic, ifd0_off = struct.unpack_from(f"{endian}HI", data, 2)
+    if magic != 42:
+        raise ValueError(f"Invalid TIFF magic: {magic}")
+
+    type_sizes = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8}
+
+    def parse_ifd(offset: int) -> dict[int, tuple[int, int, int]]:
+        (cnt,) = struct.unpack_from(f"{endian}H", data, offset)
+        out: dict[int, tuple[int, int, int]] = {}
+        cursor = offset + 2
+        for _ in range(cnt):
+            tag, typ, count = struct.unpack_from(f"{endian}HHI", data, cursor)
+            out[tag] = (typ, count, cursor + 8)
+            cursor += 12
+        return out
+
+    def read_vals(entry: tuple[int, int, int]) -> list[float]:
+        typ, count, val_off = entry
+        total = count * type_sizes.get(typ, 1)
+        start = val_off if total <= 4 else struct.unpack_from(f"{endian}I", data, val_off)[0]
+        res: list[float] = []
+        for i in range(count):
+            if typ in (1, 7):
+                res.append(float(data[start + i]))
+            elif typ == 3:
+                res.append(float(struct.unpack_from(f"{endian}H", data, start + i * 2)[0]))
+            elif typ == 4:
+                res.append(float(struct.unpack_from(f"{endian}I", data, start + i * 4)[0]))
+            elif typ == 5:
+                num, den = struct.unpack_from(f"{endian}II", data, start + i * 8)
+                res.append(num / den if den > 0 else 0.0)
+            else:
+                res.append(float(struct.unpack_from(f"{endian}I", data, start + i * 4)[0]))
+        return res
+
+    ifd0 = parse_ifd(ifd0_off)
+    candidates = [ifd0]
+    if 330 in ifd0:
+        for sub_off in read_vals(ifd0[330]):
+            if 0 < int(sub_off) < len(data):
+                candidates.append(parse_ifd(int(sub_off)))
+
+    cfa_ifd = None
+    for ifd in candidates:
+        if 262 in ifd and int(read_vals(ifd[262])[0]) == 32803:
+            cfa_ifd = ifd
+            break
+        if 33422 in ifd and 273 in ifd:
+            cfa_ifd = ifd
+            break
+    if cfa_ifd is None:
+        raise ValueError("Missing CFA image IFD in DNG")
+
+    width = int(read_vals(cfa_ifd[256])[0])
+    height = int(read_vals(cfa_ifd[257])[0])
+    bps = int(read_vals(cfa_ifd[258])[0]) if 258 in cfa_ifd else 16
+    comp = int(read_vals(cfa_ifd[259])[0]) if 259 in cfa_ifd else 1
+    if comp != 1:
+        raise ValueError(f"Unsupported DNG compression={comp}; install rawpy for compressed DNGs.")
+
+    cfa_rev = {(0, 1, 1, 2): "rggb", (2, 1, 1, 0): "bggr", (1, 0, 2, 1): "grbg", (1, 2, 0, 1): "gbrg"}
+    if 33422 in cfa_ifd:
+        pat_tuple = tuple(int(v) for v in read_vals(cfa_ifd[33422])[:4])
+        if pat_tuple not in cfa_rev:
+            raise ValueError(f"Unsupported CFA pattern: {pat_tuple}")
+        pattern = cfa_rev[pat_tuple]
+    else:
+        pattern = "rggb"
+
+    bl_entry = cfa_ifd.get(50714) or ifd0.get(50714)
+    if bl_entry:
+        bl_vals = read_vals(bl_entry)
+        bl_tuple = tuple(bl_vals[:4]) if len(bl_vals) >= 4 else (bl_vals[0],) * 4
+    else:
+        bl_tuple = (0.0, 0.0, 0.0, 0.0)
+
+    wl_entry = cfa_ifd.get(50717) or ifd0.get(50717)
+    white_level = read_vals(wl_entry)[0] if wl_entry else float((1 << bps) - 1)
+
+    offsets = [int(v) for v in read_vals(cfa_ifd[273])]
+    counts = [int(v) for v in read_vals(cfa_ifd[279])]
+    samples: list[int] = []
+    expected = width * height
+    for off, cnt in zip(offsets, counts):
+        n_samp = min(cnt // 2, expected - len(samples))
+        samples.extend(struct.unpack_from(f"{endian}{n_samp}H", data, off))
+
+    return BayerDNGImage(
+        width=width,
+        height=height,
+        pattern=pattern,
+        samples=samples,
+        black_level=bl_tuple,  # type: ignore[arg-type]
+        white_level=white_level,
+    )
+
+
+def read_bayer_dng(path: Path) -> BayerDNGImage:
+    """Reads an uncompressed DNG natively or delegates compressed DNGs to `rawpy` if installed."""
+    raw_bytes = path.read_bytes()
+    try:
+        return read_bayer_dng_bytes(raw_bytes)
+    except ValueError:
+        try:
+            import rawpy  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError(
+                f"{path}: compressed DNG requires `pip install rawpy` for offline decoding."
+            ) from exc
+        with rawpy.imread(str(path)) as rp:
+            vis = rp.raw_image_visible
+            h, w = int(vis.shape[0]), int(vis.shape[1])
+            bl = tuple(float(v) for v in rp.black_level_per_channel[:4])
+            wl = float(rp.white_level)
+            desc = rp.color_desc.decode("ascii", errors="ignore").lower()
+            pat_arr = rp.raw_pattern[:2, :2].flatten()
+            pat_str = "".join(desc[idx] for idx in pat_arr)
+            if pat_str not in ("rggb", "bggr", "grbg", "gbrg"):
+                pat_str = "rggb"
+            return BayerDNGImage(
+                width=w,
+                height=h,
+                pattern=pat_str,
+                samples=[int(v) for v in vis.flatten().tolist()],
+                black_level=bl,  # type: ignore[arg-type]
+                white_level=wl,
+            )
+
+
+def superpixel_linearize(
+    img: BayerDNGImage,
+    roi: tuple[float, float, float, float] | None = None,
+    saturation_fraction: float = 0.98,
+) -> tuple[int, int, list[tuple[float, float, float, bool]]]:
+    """Demosaic-free 2x2 Bayer super-pixel linearization matching Swift's `BayerLinearizer`."""
+    qw, qh = img.width // 2, img.height // 2
+    if roi is not None:
+        rx, ry, rw, rh = roi
+        sx = max(0, min(qw - 1, int(math.floor(rx * qw))))
+        sy = max(0, min(qh - 1, int(math.floor(ry * qh))))
+        ew = max(1, min(qw - sx, int(math.floor(rw * qw))))
+        eh = max(1, min(qh - sy, int(math.floor(rh * qh))))
+        ex, ey = sx + ew, sy + eh
+    else:
+        sx, sy, ex, ey = 0, 0, qw, qh
+
+    bl = img.black_level
+    wl = img.white_level
+    sat_th = wl * saturation_fraction
+    inv = [1.0 / (wl - bl[i]) for i in range(4)]
+
+    pixels: list[tuple[float, float, float, bool]] = []
+    for qy in range(sy, ey):
+        r0 = (qy * 2) * img.width
+        r1 = (qy * 2 + 1) * img.width
+        for qx in range(sx, ex):
+            x0 = qx * 2
+            s0 = float(img.samples[r0 + x0])
+            s1 = float(img.samples[r0 + x0 + 1])
+            s2 = float(img.samples[r1 + x0])
+            s3 = float(img.samples[r1 + x0 + 1])
+            is_sat = s0 >= sat_th or s1 >= sat_th or s2 >= sat_th or s3 >= sat_th
+            v0 = max(0.0, (s0 - bl[0]) * inv[0])
+            v1 = max(0.0, (s1 - bl[1]) * inv[1])
+            v2 = max(0.0, (s2 - bl[2]) * inv[2])
+            v3 = max(0.0, (s3 - bl[3]) * inv[3])
+            if img.pattern == "rggb":
+                r, g, b = v0, 0.5 * (v1 + v2), v3
+            elif img.pattern == "bggr":
+                b, g, r = v0, 0.5 * (v1 + v2), v3
+            elif img.pattern == "grbg":
+                g, r, b = 0.5 * (v0 + v3), v1, v2
+            else:  # gbrg
+                g, b, r = 0.5 * (v0 + v3), v1, v2
+            pixels.append((r, g, b, is_sat))
+    return (ex - sx, ey - sy, pixels)
+
+
+def sample_colorchecker_24_from_linear_image(
+    width: int,
+    height: int,
+    pixels: Sequence[tuple[float, float, float, bool]],
+) -> list[list[float]]:
+    """Samples the inner 40% median RGB of each 4x6 cell matching Swift's `ColorCalibrationService`."""
+    cell_w = width / 6.0
+    cell_h = height / 4.0
+    patches: list[list[float]] = []
+    for row in range(4):
+        for col in range(6):
+            xs = max(0, int(math.floor((col + 0.30) * cell_w)))
+            xe = min(width, max(xs + 1, int(math.ceil((col + 0.70) * cell_w))))
+            ys = max(0, int(math.floor((row + 0.30) * cell_h)))
+            ye = min(height, max(ys + 1, int(math.ceil((row + 0.70) * cell_h))))
+            rs, gs, bs = [], [], []
+            for y in range(ys, ye):
+                off = y * width
+                for x in range(xs, xe):
+                    r, g, b, is_sat = pixels[off + x]
+                    if not is_sat:
+                        rs.append(r)
+                        gs.append(g)
+                        bs.append(b)
+            if rs:
+                rs.sort()
+                gs.sort()
+                bs.sort()
+                mid = len(rs) // 2
+                patches.append([rs[mid], gs[mid], bs[mid]])
+            else:
+                cx = min(width - 1, (xs + xe) // 2)
+                cy = min(height - 1, (ys + ye) // 2)
+                r, g, b, _ = pixels[cy * width + cx]
+                patches.append([r, g, b])
+    return patches
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Fit Finlayson RPCC / 3x3 CCM calibration from 24 linear ColorChecker patches (JSON)."
+        description="Fit Finlayson RPCC / 3x3 CCM calibration from 24 linear ColorChecker patches (JSON or DNG)."
     )
-    parser.add_argument("patches_json", type=Path, help="JSON file containing {'patches': [[r,g,b], ...]} (24 items)")
+    parser.add_argument("input_path", type=Path, help="JSON patch file OR Bayer DNG image containing a 4x6 ColorChecker")
+    parser.add_argument(
+        "--dng-roi",
+        type=float,
+        nargs=4,
+        default=None,
+        metavar=("X", "Y", "W", "H"),
+        help="Normalized ROI (x y w h) of the 4x6 chart inside the DNG (default: full image).",
+    )
     parser.add_argument("--model", choices=("rpcc_degree_2", "linear_3x3"), default="rpcc_degree_2")
     parser.add_argument("--ridge-lambda", type=float, default=1e-4)
     parser.add_argument("--illumination", default="torch_pulse")
@@ -406,8 +706,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", "-o", type=Path, default=None, help="Output Swift-compatible calibration JSON")
     args = parser.parse_args(argv)
 
-    payload = json.loads(args.patches_json.read_text(encoding="utf-8"))
-    patches = payload["patches"] if isinstance(payload, dict) else payload
+    if args.input_path.suffix.lower() == ".dng":
+        dng_img = read_bayer_dng(args.input_path)
+        roi_tuple = tuple(args.dng_roi) if args.dng_roi else None
+        w, h, pix = superpixel_linearize(dng_img, roi=roi_tuple)  # type: ignore[arg-type]
+        patches = sample_colorchecker_24_from_linear_image(w, h, pix)
+    else:
+        payload = json.loads(args.input_path.read_text(encoding="utf-8"))
+        patches = payload["patches"] if isinstance(payload, dict) else payload
     profile = calibrate_colorchecker(
         measured_patches=patches,
         model_type=args.model,

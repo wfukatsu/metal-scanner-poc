@@ -132,6 +132,29 @@ public final class RecordHistoryStore: ObservableObject {
         return url
     }
 
+    /// Exports all stored identify scans as a single JSON array directly consumable by `tools/evaluate_scans.py`.
+    public func exportAllIdentifyScansBatchJSONFile() throws -> URL {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(identifyScans)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("metal_scanner_dataset_batch_\(timestampStamp()).json")
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+
+    /// Returns the number of saved raw DNG + metadata dataset folders in `Documents/MetalScannerDatasets`.
+    public func rawDatasetBundleCount() -> Int {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let root = docs.appendingPathComponent("MetalScannerDatasets", isDirectory: true)
+        guard let items = try? FileManager.default.contentsOfDirectory(atPath: root.path) else {
+            return 0
+        }
+        return items.filter { $0.hasPrefix("scan_") }.count
+    }
+
     public func exportReuseJSONFile(_ record: ReuseAssessmentRecord) throws -> URL {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

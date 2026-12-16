@@ -606,13 +606,19 @@ public final class CameraCaptureService: NSObject, ObservableObject {
         }
     }
 
-    /// Decodes a Bayer RAW DNG directly into a scene-referred linear RGB ROI buffer using `CIRAWFilter`
-    /// with global/local tone curves, gamut mapping, and noise reduction explicitly disabled.
+    /// Decodes a Bayer RAW DNG into a scene-referred linear RGB ROI buffer.
+    /// Priority 1: Direct demosaic-free 2x2 Bayer super-pixel parsing via `DNGDirectBayerParser` (exact photon linearity).
+    /// Priority 2 (fallback for lossless-JPEG compressed DNGs): `CIRAWFilter` with all tone/gamut/NR curves disabled.
     public func decodeLinearROIFromDNG(
         _ dngData: Data,
         roi: ROIRectNormalized,
         maxDimension: Int = 256
     ) -> LinearRGBImageBuffer? {
+        if let bayerBuffer = try? DNGDirectBayerParser().parseBayerBuffer(from: dngData),
+           let directLinear = try? BayerLinearizer().superPixelLinearize(buffer: bayerBuffer, roi: roi) {
+            return directLinear
+        }
+
         guard let rawFilter = CIRAWFilter(imageData: dngData, identifierHint: nil) else {
             return nil
         }

@@ -355,6 +355,26 @@ public struct MultimodalFeatureVectorBuilder: Sendable {
         return vector
     }
 
+    /// Migrates a persisted v1 (1,552-dim) or v2 (1,568-dim) feature vector to the v2 1,568-dim layout
+    /// by preserving the 1,536-dim Vision embeddings and re-encoding the 32-dim extended sensor block from `features`.
+    public func migrateToV2(vector: [Float], features: FeatureSet) throws -> [Float] {
+        if vector.count == Self.totalDimensionV2 {
+            return vector
+        }
+        guard vector.count == Self.totalDimension else {
+            throw MultimodalFeatureVectorError.invalidEmbeddingDimension(
+                expected: Self.totalDimensionV2,
+                actual: vector.count
+            )
+        }
+        let visionPrefixCount = Self.visionEmbeddingDim * 2
+        var migrated: [Float] = []
+        migrated.reserveCapacity(Self.totalDimensionV2)
+        migrated.append(contentsOf: vector.prefix(visionPrefixCount))
+        migrated.append(contentsOf: encodeExtendedSensorFeatures(features))
+        return migrated
+    }
+
     /// Encodes 32-dim extended physical features: base 16 dims + 16 dims for RAW linear delta, Lab, calibration, and BRDF.
     public func encodeExtendedSensorFeatures(_ features: FeatureSet) -> [Float] {
         var base = encodeSensorFeatures(features)
