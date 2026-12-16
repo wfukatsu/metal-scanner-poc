@@ -56,6 +56,12 @@ public struct SettingsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                    Button {
+                        dismiss()
+                        viewModel.showCalibrationSheet = true
+                    } label: {
+                        Label("ColorChecker 校正ガイドを開く", systemImage: "checkerboard.rectangle")
+                    }
                 }
 
                 Section("外部AIゲートウェイ接続先（任意）") {

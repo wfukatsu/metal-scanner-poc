@@ -30,6 +30,12 @@ public final class ScannerAppViewModel: ObservableObject {
     @Published public var showResultSheet = false {
         didSet { syncLiveStreamingPauseState() }
     }
+    @Published public var showCalibrationSheet = false {
+        didSet { syncLiveStreamingPauseState() }
+    }
+    @Published public var showMultiAngleSheet = false {
+        didSet { syncLiveStreamingPauseState() }
+    }
     @Published public var isLiveDetectionEnabled = true {
         didSet {
             if !isLiveDetectionEnabled {
@@ -187,6 +193,8 @@ public final class ScannerAppViewModel: ObservableObject {
             && isLiveDetectionEnabled
             && !showResultSheet
             && !showSettings
+            && !showCalibrationSheet
+            && !showMultiAngleSheet
             && !isScanning
             && !isCapturingTrainingSample
         cameraService.setLiveFrameStreamingPaused(!shouldRun)
@@ -402,6 +410,75 @@ public final class ScannerAppViewModel: ObservableObject {
         } catch {
             captureErrorMessage = error.localizedDescription
         }
+    }
+
+    // MARK: - On-Device ColorChecker Calibration (Issue #2)
+
+    /// Captures the 24-patch ColorChecker inside `chartROI` (preferring Bayer RAW linear decoding,
+    /// with deterministic sRGB->linear fallback on non-RAW devices) and fits a persisted RPCC / CCM profile.
+    @discardableResult
+    public func captureAndCalibrateColorChecker(
+        chartROI: ROIRectNormalized,
+        modelType: ColorCorrectionModelType = .rootPolynomialDegree2,
+        illuminationMode: IlluminationMode = .torchPulse
+    ) async throws -> ColorCalibrationProfile {
+        guard !isScanning else {
+            throw CameraCaptureError.captureInProgress
+        }
+        isScanning = true
+        syncLiveStreamingPauseState()
+        defer {
+            isScanning = false
+            syncLiveStreamingPauseState()
+        }
+
+        let capture = try await cameraService.captureAmbientAndFlashPair(
+            roi: chartROI,
+            illuminationMode: illuminationMode
+        )
+
+        let linearChart: LinearRGBImageBuffer
+        if illuminationMode == .ambientOnly, let ambLinear = capture.ambientLinearROI {
+            linearChart = ambLinear
+        } else if let flLinear = capture.flashLinearROI {
+            linearChart = flLinear
+        } else if let ambLinear = capture.ambientLinearROI {
+            linearChart = ambLinear
+        } else {
+            // Fallback for devices/simulators without Bayer RAW: inverse-sRGB linearize the cropped ROI
+            let srgbBuf = try featureExtractor.makeRGBABuffer(
+                from: illuminationMode == .ambientOnly ? capture.ambientROIImage : capture.flashROIImage,
+                maxDimension: 256
+            )
+            let colorimetry = ColorimetryEngine()
+            var pixels: [LinearRGBPixel] = []
+            pixels.reserveCapacity(srgbBuf.width * srgbBuf.height)
+            var idx = 0
+            while idx < srgbBuf.bytes.count {
+                let rByte = srgbBuf.bytes[idx]
+                let gByte = srgbBuf.bytes[idx + 1]
+                let bByte = srgbBuf.bytes[idx + 2]
+                let sat = (rByte >= 250 && gByte >= 250 && bByte >= 250)
+                pixels.append(
+                    LinearRGBPixel(
+                        r: colorimetry.sRGBToLinear(Double(rByte) / 255.0),
+                        g: colorimetry.sRGBToLinear(Double(gByte) / 255.0),
+                        b: colorimetry.sRGBToLinear(Double(bByte) / 255.0),
+                        isSaturated: sat
+                    )
+                )
+                idx += 4
+            }
+            linearChart = try LinearRGBImageBuffer(width: srgbBuf.width, height: srgbBuf.height, pixels: pixels)
+        }
+
+        return try colorCalibrationService.calibrateFromRectifiedChart(
+            linearChartImage: linearChart,
+            modelType: modelType,
+            ridgeLambda: 1e-4,
+            illuminationMode: illuminationMode,
+            lightingEnvId: emptyToNil(lightingEnvIdInput)
+        )
     }
 
     // MARK: - Multi-Angle BRDF Capture Session (Issue #3)
