@@ -169,9 +169,13 @@ public struct FeatureExtractor: Sendable {
             distanceMeters: distanceMeters
         )
 
+        // For 1-point Torch white-reference calibration, apply only to isolated flash-only Lab
+        // (ambient frame stays in fixed-WB D65 space); 24-patch ColorChecker profiles apply to both.
+        let ambientCalibration: ColorCalibrationProfile? =
+            (calibration?.modelType == .whiteReference1Point) ? nil : calibration
         let ambientLab = colorimetry.computeRobustLabStats(
             from: ambientLinear,
-            calibration: calibration
+            calibration: ambientCalibration
         )
 
         // Compute flash-only Lab when positive linear flash response exists
