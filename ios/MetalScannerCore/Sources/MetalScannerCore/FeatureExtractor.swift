@@ -122,7 +122,9 @@ public struct FeatureExtractor: Sendable {
     public func extractFeatures(
         ambient: RGBAImageBuffer,
         flash: RGBAImageBuffer,
-        magneticField: MagneticFieldReading
+        magneticField: MagneticFieldReading,
+        rawRadiometric: RawRadiometricFeatureSet? = nil,
+        multiAngleBRDF: MultiAngleBRDFSummary? = nil
     ) throws -> FeatureSet {
         let ambientStats = try computeStats(from: ambient)
         let flashStats = try computeStats(from: flash)
@@ -138,7 +140,78 @@ public struct FeatureExtractor: Sendable {
             ambient: ambientStats,
             flash: flashStats,
             flashDelta: delta,
-            magneticField: magneticField
+            magneticField: magneticField,
+            rawRadiometric: rawRadiometric,
+            multiAngleBRDF: multiAngleBRDF
+        )
+    }
+
+    /// Computes linear RAW radiometric stats, exposure-normalized flash subtraction,
+    /// and robust CIE L*a*b* stats (optionally calibrated via ColorChecker RPCC/CCM).
+    public func extractRawRadiometricFeatures(
+        ambientLinear: LinearRGBImageBuffer,
+        flashLinear: LinearRGBImageBuffer,
+        ambientMeta: RawExposureMetadata? = nil,
+        flashMeta: RawExposureMetadata? = nil,
+        calibration: ColorCalibrationProfile? = nil,
+        distanceMeters: Double? = nil
+    ) throws -> RawRadiometricFeatureSet {
+        let processor = RawRadiometricProcessor()
+        let colorimetry = ColorimetryEngine()
+
+        let ambStats = try processor.computeLinearStats(from: ambientLinear)
+        let flStats = try processor.computeLinearStats(from: flashLinear)
+        let delta = processor.computeLinearFlashDelta(
+            ambientStats: ambStats,
+            flashStats: flStats,
+            ambientMeta: ambientMeta,
+            flashMeta: flashMeta,
+            distanceMeters: distanceMeters
+        )
+
+        let ambientLab = colorimetry.computeRobustLabStats(
+            from: ambientLinear,
+            calibration: calibration
+        )
+
+        // Compute flash-only Lab when positive linear flash response exists
+        let flashOnlyLab: RobustLabStats?
+        if delta.deltaLuminance > 1e-4 {
+            let lab = colorimetry.computeLabFromLinearTriplet(
+                r: max(0.0, delta.deltaR),
+                g: max(0.0, delta.deltaG),
+                b: max(0.0, delta.deltaB),
+                calibration: calibration
+            )
+            flashOnlyLab = RobustLabStats(
+                medianL: (lab.l * 10_000.0).rounded() / 10_000.0,
+                medianA: (lab.a * 10_000.0).rounded() / 10_000.0,
+                medianB: (lab.b * 10_000.0).rounded() / 10_000.0,
+                medianChroma: (lab.chroma * 10_000.0).rounded() / 10_000.0,
+                hueAngleDegrees: (lab.hueAngleDegrees * 10_000.0).rounded() / 10_000.0,
+                trimmedMeanL: (lab.l * 10_000.0).rounded() / 10_000.0,
+                trimmedMeanA: (lab.a * 10_000.0).rounded() / 10_000.0,
+                trimmedMeanB: (lab.b * 10_000.0).rounded() / 10_000.0,
+                p10L: (lab.l * 10_000.0).rounded() / 10_000.0,
+                p90L: (lab.l * 10_000.0).rounded() / 10_000.0,
+                iqrL: 0.0,
+                iqrA: 0.0,
+                iqrB: 0.0,
+                clippedRatio: flStats.clippedRatio,
+                validPixelCount: min(ambStats.validPixelCount, flStats.validPixelCount)
+            )
+        } else {
+            flashOnlyLab = nil
+        }
+
+        return RawRadiometricFeatureSet(
+            ambientLinear: ambStats,
+            flashLinear: flStats,
+            linearFlashDelta: delta,
+            ambientLab: ambientLab,
+            flashOnlyLab: flashOnlyLab,
+            calibrationProfileId: calibration?.profileId,
+            usedColorCheckerCalibration: calibration != nil
         )
     }
 
@@ -200,11 +273,19 @@ public struct FeatureExtractor: Sendable {
         ambientROI: CGImage,
         flashROI: CGImage,
         magneticField: MagneticFieldReading,
-        maxDimension: Int = 512
+        maxDimension: Int = 512,
+        rawRadiometric: RawRadiometricFeatureSet? = nil,
+        multiAngleBRDF: MultiAngleBRDFSummary? = nil
     ) throws -> FeatureSet {
         let ambientBuf = try makeRGBABuffer(from: ambientROI, maxDimension: maxDimension)
         let flashBuf = try makeRGBABuffer(from: flashROI, maxDimension: maxDimension)
-        return try extractFeatures(ambient: ambientBuf, flash: flashBuf, magneticField: magneticField)
+        return try extractFeatures(
+            ambient: ambientBuf,
+            flash: flashBuf,
+            magneticField: magneticField,
+            rawRadiometric: rawRadiometric,
+            multiAngleBRDF: multiAngleBRDF
+        )
     }
     #endif
 

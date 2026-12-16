@@ -13,9 +13,10 @@ import argparse
 import base64
 import csv
 import json
+import math
 import statistics
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,7 @@ GROUND_TRUTH_CLASSES: tuple[str, ...] = ALL_CLASSES[:-1]
 MAJOR_METALS: frozenset[str] = frozenset(
     {"carbon_steel", "stainless", "aluminum", "copper", "brass", "titanium"}
 )
+SILVER_METALS: tuple[str, ...] = ("carbon_steel", "stainless", "aluminum", "titanium")
 
 
 class ScanValidationError(ValueError):
@@ -212,6 +214,16 @@ def evaluate_method(records: list[dict[str, Any]], method: str) -> MethodEvaluat
             pairs.append((gt_label, pred))
             if isinstance(ml.get("inference_duration_ms"), (int, float)):
                 latencies.append(float(ml["inference_duration_ms"]))
+        elif method == "refined":
+            ref = rec.get("refined_result")
+            if not isinstance(ref, dict):
+                not_run_or_failed += 1
+                continue
+            pred = ref.get("predicted_class")
+            if pred not in ALL_CLASSES:
+                not_run_or_failed += 1
+                continue
+            pairs.append((gt_label, pred))
         else:
             raise ValueError(f"Unknown method: {method}")
 
@@ -283,6 +295,241 @@ def evaluate_method(records: list[dict[str, Any]], method: str) -> MethodEvaluat
         latency_ms_median=round(statistics.median(latencies), 2) if latencies else None,
         latency_ms_max=round(max(latencies), 2) if latencies else None,
     )
+
+
+@dataclass(frozen=True)
+class SelectiveMetrics:
+    sample_count: int
+    aurc: float | None
+    excess_aurc: float | None
+    coverage_at_risk_05: float | None
+    ece: float | None
+    optimal_temperature: float | None
+    ece_after_temperature_scaling: float | None
+
+
+@dataclass(frozen=True)
+class GroupEvaluationSummary:
+    group_field: str
+    group_count: int
+    unlabeled_group_count: int
+    per_group_accuracy: dict[str, float]
+    macro_group_accuracy: float | None
+    per_group_coverage: dict[str, float]
+    macro_group_coverage: float | None
+
+
+def compute_macro_f1(evaluation: MethodEvaluation) -> float | None:
+    f1s = [cm.f1 for cm in evaluation.class_metrics if cm.support > 0 and cm.f1 is not None]
+    return statistics.mean(f1s) if f1s else None
+
+
+def compute_ece(confidences: list[float], correct_flags: list[int], num_bins: int = 10) -> float | None:
+    n = len(confidences)
+    if n == 0:
+        return None
+    ece = 0.0
+    for b in range(num_bins):
+        lo = b / num_bins
+        hi = (b + 1) / num_bins
+        indices = [
+            i for i, c in enumerate(confidences)
+            if (lo <= c <= hi if b == num_bins - 1 else lo <= c < hi)
+        ]
+        if not indices:
+            continue
+        bin_acc = sum(correct_flags[i] for i in indices) / len(indices)
+        bin_conf = sum(confidences[i] for i in indices) / len(indices)
+        ece += (len(indices) / n) * abs(bin_acc - bin_conf)
+    return round(ece, 6)
+
+
+def _temperature_scaled_probs(score_map: dict[str, float], temperature: float) -> dict[str, float]:
+    eps = 1e-9
+    logits = {k: math.log(max(eps, float(v))) / max(0.05, temperature) for k, v in score_map.items()}
+    max_l = max(logits.values())
+    exps = {k: math.exp(v - max_l) for k, v in logits.items()}
+    total = sum(exps.values())
+    return {k: v / total for k, v in exps.items()} if total > 0 else score_map
+
+
+def fit_temperature_scaling(
+    scored_samples: list[tuple[str, dict[str, float]]],
+) -> tuple[float, float | None]:
+    """Finds scalar temperature T > 0 minimizing NLL on multi-class probability dictionaries."""
+    if not scored_samples:
+        return 1.0, None
+
+    best_t = 1.0
+    best_nll = float("inf")
+    # Coarse-to-fine grid search over T in [0.2, 5.0]
+    for step in range(20, 501, 5):
+        t = step / 100.0
+        nll = 0.0
+        for gt, scores in scored_samples:
+            probs = _temperature_scaled_probs(scores, t)
+            p_gt = max(1e-9, probs.get(gt, 1e-9))
+            nll -= math.log(p_gt)
+        if nll < best_nll:
+            best_nll = nll
+            best_t = t
+
+    confs: list[float] = []
+    flags: list[int] = []
+    for gt, scores in scored_samples:
+        probs = _temperature_scaled_probs(scores, best_t)
+        top_cls, top_conf = max(probs.items(), key=lambda kv: kv[1])
+        confs.append(top_conf)
+        flags.append(1 if top_cls == gt else 0)
+    return round(best_t, 3), compute_ece(confs, flags)
+
+
+def compute_selective_metrics(records: list[dict[str, Any]], method: str = "coreml") -> SelectiveMetrics:
+    """Computes Risk-Coverage AURC, Excess-AURC, Coverage@Risk<=5%, ECE, and Temperature Scaling."""
+    confirmed = [r for r in records if r["ground_truth"]["status"] == "confirmed"]
+    scored_items: list[tuple[float, int]] = []  # (confidence, is_correct)
+    prob_maps: list[tuple[str, dict[str, float]]] = []
+
+    for rec in confirmed:
+        gt = rec["ground_truth"]["material_class"]
+        if method == "coreml":
+            ml = rec.get("coreml_result")
+            if not isinstance(ml, dict) or ml.get("status") != "predicted":
+                continue
+            scores = ml.get("class_scores")
+            if not isinstance(scores, dict) or not scores:
+                continue
+            valid_scores = {k: float(v) for k, v in scores.items() if k in GROUND_TRUTH_CLASSES and isinstance(v, (int, float))}
+            if not valid_scores:
+                continue
+            top_cls, top_conf = max(valid_scores.items(), key=lambda kv: kv[1])
+            scored_items.append((min(1.0, max(0.0, top_conf)), 1 if top_cls == gt else 0))
+            prob_maps.append((gt, valid_scores))
+        elif method == "refined":
+            ref = rec.get("refined_result")
+            if not isinstance(ref, dict):
+                continue
+            top_cands = ref.get("top_candidates")
+            if not isinstance(top_cands, list) or not top_cands:
+                continue
+            valid_scores = {
+                c["material_class"]: float(c["score"])
+                for c in top_cands
+                if isinstance(c, dict) and c.get("material_class") in GROUND_TRUTH_CLASSES
+            }
+            if not valid_scores:
+                continue
+            top_cls, top_conf = max(valid_scores.items(), key=lambda kv: kv[1])
+            scored_items.append((min(1.0, max(0.0, top_conf)), 1 if top_cls == gt else 0))
+            prob_maps.append((gt, valid_scores))
+
+    n = len(scored_items)
+    if n == 0:
+        return SelectiveMetrics(0, None, None, None, None, None, None)
+
+    # Sort descending by confidence for Risk-Coverage curve (Geifman & El-Yaniv, 2017)
+    ranked = sorted(scored_items, key=lambda item: item[0], reverse=True)
+    cum_errors = 0
+    risks: list[float] = []
+    cov_at_risk_05 = 0.0
+    for idx, (_, is_correct) in enumerate(ranked, start=1):
+        if not is_correct:
+            cum_errors += 1
+        risk = cum_errors / idx
+        cov = idx / n
+        risks.append(risk)
+        if risk <= 0.05:
+            cov_at_risk_05 = cov
+
+    aurc = sum(risks) / n
+    # Optimal oracle AURC (all correct predictions ranked first, all errors last)
+    overall_error = cum_errors / n
+    oracle_aurc = (
+        overall_error + (1.0 - overall_error) * math.log(1.0 - overall_error)
+        if overall_error < 1.0
+        else 1.0
+    )
+    e_aurc = max(0.0, aurc - oracle_aurc)
+
+    ece_before = compute_ece([c for c, _ in scored_items], [f for _, f in scored_items])
+    opt_t, ece_after = fit_temperature_scaling(prob_maps)
+
+    return SelectiveMetrics(
+        sample_count=n,
+        aurc=round(aurc, 6),
+        excess_aurc=round(e_aurc, 6),
+        coverage_at_risk_05=round(cov_at_risk_05, 4),
+        ece=ece_before,
+        optimal_temperature=opt_t,
+        ece_after_temperature_scaling=ece_after,
+    )
+
+
+def evaluate_by_group(
+    records: list[dict[str, Any]],
+    method: str,
+    group_field: str = "specimen_id",
+) -> GroupEvaluationSummary:
+    """Computes leakage-aware group-wise accuracy & coverage (LOSO by specimen_id / LOEO by lighting_env_id)."""
+    confirmed = [r for r in records if r["ground_truth"]["status"] == "confirmed"]
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    unlabeled = 0
+    for rec in confirmed:
+        prov = rec.get("provenance") if isinstance(rec.get("provenance"), dict) else {}
+        gval = prov.get(group_field)
+        if isinstance(gval, str) and gval.strip():
+            grouped[gval.strip()].append(rec)
+        else:
+            unlabeled += 1
+
+    per_acc: dict[str, float] = {}
+    per_cov: dict[str, float] = {}
+    for gname, grecs in sorted(grouped.items()):
+        ev = evaluate_method(grecs, method)
+        if ev.all_7_classes_overall_accuracy is not None:
+            per_acc[gname] = round(ev.all_7_classes_overall_accuracy, 4)
+        if ev.coverage is not None:
+            per_cov[gname] = round(ev.coverage, 4)
+
+    return GroupEvaluationSummary(
+        group_field=group_field,
+        group_count=len(grouped),
+        unlabeled_group_count=unlabeled,
+        per_group_accuracy=per_acc,
+        macro_group_accuracy=round(statistics.mean(per_acc.values()), 4) if per_acc else None,
+        per_group_coverage=per_cov,
+        macro_group_coverage=round(statistics.mean(per_cov.values()), 4) if per_cov else None,
+    )
+
+
+def render_ablation_comparison_markdown(
+    experiments: list[tuple[str, list[dict[str, Any]]]],
+    method: str = "coreml",
+) -> str:
+    """Renders a side-by-side ablation table comparing Exp 0..Exp 5 on Macro-F1, LOSO/LOEO, AURC, and ECE."""
+    lines = [
+        f"# アブレーション比較レポート（対象方式: `{method}`）",
+        "",
+        "| 実験名 | 確認済件数 | Macro-F1 | 7クラス正解率 | カバレッジ | LOSO平均正解率 | LOEO平均正解率 | AURC (↓) | E-AURC (↓) | ECE (↓) |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for exp_name, recs in experiments:
+        ev = evaluate_method(recs, method)
+        macro_f1 = compute_macro_f1(ev)
+        loso = evaluate_by_group(recs, method, "specimen_id")
+        loeo = evaluate_by_group(recs, method, "lighting_env_id")
+        sel = compute_selective_metrics(recs, method) if method in ("coreml", "refined") else SelectiveMetrics(0, None, None, None, None, None, None)
+        aurc_s = f"{sel.aurc:.4f}" if sel.aurc is not None else "N/A"
+        e_aurc_s = f"{sel.excess_aurc:.4f}" if sel.excess_aurc is not None else "N/A"
+        ece_s = f"{sel.ece:.4f}" if sel.ece is not None else "N/A"
+        lines.append(
+            f"| {exp_name} | {ev.evaluated_count} | {_fmt_pct(macro_f1)} | "
+            f"{_fmt_pct(ev.all_7_classes_overall_accuracy)} | {_fmt_pct(ev.coverage)} | "
+            f"{_fmt_pct(loso.macro_group_accuracy)} | {_fmt_pct(loeo.macro_group_accuracy)} | "
+            f"{aurc_s} | {e_aurc_s} | {ece_s} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
 
 
 def _fmt_pct(value: float | None) -> str:
@@ -410,6 +657,40 @@ def render_markdown_report(records: list[dict[str, Any]]) -> str:
             lines.append(f"| `{gt_cls}` | {row_vals} |")
         lines.append("")
 
+        # Silver-metal 4-class sub-confusion matrix (carbon_steel, stainless, aluminum, titanium)
+        silver_total = sum(
+            sum(evaluation.confusion_matrix[g].values()) for g in SILVER_METALS
+        )
+        if silver_total > 0:
+            lines.append("### 銀色金属 4 クラス部分混同行列（識別難所フォーカス）")
+            lines.append("")
+            s_cols = SILVER_METALS + ("unknown",)
+            lines.append("| 正解 \\ 推定 | " + " | ".join(f"`{c}`" for c in s_cols) + " |")
+            lines.append("| --- | " + " | ".join("---:" for _ in s_cols) + " |")
+            for gt_cls in SILVER_METALS:
+                s_vals = " | ".join(str(evaluation.confusion_matrix[gt_cls][p]) for p in s_cols)
+                lines.append(f"| `{gt_cls}` | {s_vals} |")
+            lines.append("")
+
+    # Selective classification (AURC / ECE / Temperature Scaling) and Group-based LOSO / LOEO summary
+    if has_coreml:
+        sel = compute_selective_metrics(records, "coreml")
+        loso = evaluate_by_group(records, "coreml", "specimen_id")
+        loeo = evaluate_by_group(records, "coreml", "lighting_env_id")
+        lines.extend(
+            [
+                "## 6. Selective Classification・校正・グループ別（LOSO / LOEO）評価（Core ML）",
+                "",
+                f"- Macro-F1: **{_fmt_pct(compute_macro_f1(coreml_eval))}**",
+                f"- AURC（↓低いほど棄却順位が優秀）: **{f'{sel.aurc:.4f}' if sel.aurc is not None else 'N/A'}** / Excess-AURC: **{f'{sel.excess_aurc:.4f}' if sel.excess_aurc is not None else 'N/A'}**",
+                f"- Coverage @ Risk ≤ 5%: **{_fmt_pct(sel.coverage_at_risk_05)}**",
+                f"- ECE（校正前 → Temperature Scaling T={sel.optimal_temperature} 後）: **{f'{sel.ece:.4f}' if sel.ece is not None else 'N/A'} → {f'{sel.ece_after_temperature_scaling:.4f}' if sel.ece_after_temperature_scaling is not None else 'N/A'}**",
+                f"- LOSO（`specimen_id` 単位、{loso.group_count} 試験片）マクロ正解率: **{_fmt_pct(loso.macro_group_accuracy)}** / マクロカバレッジ: **{_fmt_pct(loso.macro_group_coverage)}**",
+                f"- LOEO（`lighting_env_id` 単位、{loeo.group_count} 環境）マクロ正解率: **{_fmt_pct(loeo.macro_group_accuracy)}** / マクロカバレッジ: **{_fmt_pct(loeo.macro_group_coverage)}**",
+                "",
+            ]
+        )
+
     return "\n".join(lines)
 
 
@@ -419,9 +700,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "inputs",
-        nargs="+",
+        nargs="*",
         type=Path,
         help="Path(s) to exported scan JSON files or directories containing them.",
+    )
+    parser.add_argument(
+        "--ablation",
+        action="append",
+        default=[],
+        help="Ablation experiment entry in 'Label=path/to/scans' format (repeatable).",
+    )
+    parser.add_argument(
+        "--ablation-method",
+        choices=("local", "coreml", "refined", "external_ai"),
+        default="coreml",
+        help="Target method for --ablation comparison table (default: coreml).",
     )
     parser.add_argument(
         "--output",
@@ -437,6 +730,26 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional output CSV path for scan-level tabular analysis (FR-17).",
     )
     args = parser.parse_args(argv)
+
+    if args.ablation:
+        experiments: list[tuple[str, list[dict[str, Any]]]] = []
+        for entry in args.ablation:
+            if "=" not in entry:
+                print(f"Error: --ablation expects Label=Path, got {entry!r}", file=sys.stderr)
+                return 1
+            label, path_str = entry.split("=", 1)
+            experiments.append((label.strip(), load_scans([Path(path_str.strip())])))
+        report = render_ablation_comparison_markdown(experiments, method=args.ablation_method)
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(report, encoding="utf-8")
+            print(f"Ablation report written to {args.output} ({len(experiments)} experiments).")
+        else:
+            print(report)
+        return 0
+
+    if not args.inputs:
+        parser.error("the following arguments are required: inputs (unless --ablation is used)")
 
     try:
         records = load_scans(args.inputs)
@@ -465,6 +778,10 @@ def write_scans_csv(records: list[dict[str, Any]], output_path: Path) -> None:
         "timestamp",
         "mode",
         "specimen_id",
+        "lighting_env_id",
+        "calibration_id",
+        "captured_bayer_raw",
+        "illumination_mode",
         "local_predicted_class",
         "local_latency_ms",
         "coreml_predicted_class",
@@ -480,6 +797,7 @@ def write_scans_csv(records: list[dict[str, Any]], output_path: Path) -> None:
         writer.writeheader()
         for r in records:
             prov = r.get("provenance") if isinstance(r.get("provenance"), dict) else {}
+            cond = r.get("capture_conditions") if isinstance(r.get("capture_conditions"), dict) else {}
             ml = r.get("coreml_result") if isinstance(r.get("coreml_result"), dict) else {}
             mag = r.get("features", {}).get("magnetic_field", {})
             writer.writerow(
@@ -489,6 +807,10 @@ def write_scans_csv(records: list[dict[str, Any]], output_path: Path) -> None:
                     "timestamp": r.get("timestamp", ""),
                     "mode": r.get("mode", "identify"),
                     "specimen_id": prov.get("specimen_id") or "",
+                    "lighting_env_id": prov.get("lighting_env_id") or "",
+                    "calibration_id": prov.get("calibration_id") or "",
+                    "captured_bayer_raw": cond.get("captured_bayer_raw") if cond.get("captured_bayer_raw") is not None else "",
+                    "illumination_mode": cond.get("illumination_mode") or "",
                     "local_predicted_class": r.get("local_result", {}).get("predicted_class", ""),
                     "local_latency_ms": r.get("local_result", {}).get("inference_duration_ms", ""),
                     "coreml_predicted_class": ml.get("predicted_class") or "",

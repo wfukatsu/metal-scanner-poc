@@ -136,6 +136,10 @@ public struct CaptureConditions: Codable, Equatable, Sendable {
     public let flashSupported: Bool
     public let flashFired: Bool
     public let constraints: [String]
+    public let illuminationMode: IlluminationMode?
+    public let capturedBayerRAW: Bool?
+    public let ambientExposure: RawExposureMetadata?
+    public let flashExposure: RawExposureMetadata?
 
     public init(
         exposureLock: ParameterLockState,
@@ -143,7 +147,11 @@ public struct CaptureConditions: Codable, Equatable, Sendable {
         focusLock: ParameterLockState,
         flashSupported: Bool,
         flashFired: Bool,
-        constraints: [String] = []
+        constraints: [String] = [],
+        illuminationMode: IlluminationMode? = nil,
+        capturedBayerRAW: Bool? = nil,
+        ambientExposure: RawExposureMetadata? = nil,
+        flashExposure: RawExposureMetadata? = nil
     ) {
         self.exposureLock = exposureLock
         self.whiteBalanceLock = whiteBalanceLock
@@ -151,6 +159,24 @@ public struct CaptureConditions: Codable, Equatable, Sendable {
         self.flashSupported = flashSupported
         self.flashFired = flashFired
         self.constraints = constraints
+        self.illuminationMode = illuminationMode
+        self.capturedBayerRAW = capturedBayerRAW
+        self.ambientExposure = ambientExposure
+        self.flashExposure = flashExposure
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.exposureLock = try container.decode(ParameterLockState.self, forKey: .exposureLock)
+        self.whiteBalanceLock = try container.decode(ParameterLockState.self, forKey: .whiteBalanceLock)
+        self.focusLock = try container.decode(ParameterLockState.self, forKey: .focusLock)
+        self.flashSupported = try container.decode(Bool.self, forKey: .flashSupported)
+        self.flashFired = try container.decode(Bool.self, forKey: .flashFired)
+        self.constraints = try container.decodeIfPresent([String].self, forKey: .constraints) ?? []
+        self.illuminationMode = try container.decodeIfPresent(IlluminationMode.self, forKey: .illuminationMode)
+        self.capturedBayerRAW = try container.decodeIfPresent(Bool.self, forKey: .capturedBayerRAW)
+        self.ambientExposure = try container.decodeIfPresent(RawExposureMetadata.self, forKey: .ambientExposure)
+        self.flashExposure = try container.decodeIfPresent(RawExposureMetadata.self, forKey: .flashExposure)
     }
 
     enum CodingKeys: String, CodingKey {
@@ -160,6 +186,10 @@ public struct CaptureConditions: Codable, Equatable, Sendable {
         case flashSupported = "flash_supported"
         case flashFired = "flash_fired"
         case constraints
+        case illuminationMode = "illumination_mode"
+        case capturedBayerRAW = "captured_bayer_raw"
+        case ambientExposure = "ambient_exposure"
+        case flashExposure = "flash_exposure"
     }
 }
 
@@ -333,17 +363,33 @@ public struct FeatureSet: Codable, Equatable, Sendable {
     public let flash: ImageROIStats
     public let flashDelta: FlashImageDelta
     public let magneticField: MagneticFieldReading
+    public let rawRadiometric: RawRadiometricFeatureSet?
+    public let multiAngleBRDF: MultiAngleBRDFSummary?
 
     public init(
         ambient: ImageROIStats,
         flash: ImageROIStats,
         flashDelta: FlashImageDelta,
-        magneticField: MagneticFieldReading
+        magneticField: MagneticFieldReading,
+        rawRadiometric: RawRadiometricFeatureSet? = nil,
+        multiAngleBRDF: MultiAngleBRDFSummary? = nil
     ) {
         self.ambient = ambient
         self.flash = flash
         self.flashDelta = flashDelta
         self.magneticField = magneticField
+        self.rawRadiometric = rawRadiometric
+        self.multiAngleBRDF = multiAngleBRDF
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.ambient = try container.decode(ImageROIStats.self, forKey: .ambient)
+        self.flash = try container.decode(ImageROIStats.self, forKey: .flash)
+        self.flashDelta = try container.decode(FlashImageDelta.self, forKey: .flashDelta)
+        self.magneticField = try container.decode(MagneticFieldReading.self, forKey: .magneticField)
+        self.rawRadiometric = try container.decodeIfPresent(RawRadiometricFeatureSet.self, forKey: .rawRadiometric)
+        self.multiAngleBRDF = try container.decodeIfPresent(MultiAngleBRDFSummary.self, forKey: .multiAngleBRDF)
     }
 
     enum CodingKeys: String, CodingKey {
@@ -351,6 +397,8 @@ public struct FeatureSet: Codable, Equatable, Sendable {
         case flash
         case flashDelta = "flash_delta"
         case magneticField = "magnetic_field"
+        case rawRadiometric = "raw_radiometric"
+        case multiAngleBRDF = "multi_angle_brdf"
     }
 }
 
@@ -684,6 +732,9 @@ public struct ProvenanceRecord: Codable, Equatable, Sendable {
     public let deviceModel: String?
     public let osVersion: String?
     public let appVersion: String?
+    public let lightingEnvId: String?
+    public let calibrationId: String?
+    public let alloyGrade: String?
 
     public init(
         specimenId: String? = nil,
@@ -692,7 +743,10 @@ public struct ProvenanceRecord: Codable, Equatable, Sendable {
         surfaceCondition: String? = nil,
         deviceModel: String? = nil,
         osVersion: String? = nil,
-        appVersion: String? = nil
+        appVersion: String? = nil,
+        lightingEnvId: String? = nil,
+        calibrationId: String? = nil,
+        alloyGrade: String? = nil
     ) {
         self.specimenId = specimenId
         self.lotId = lotId
@@ -701,6 +755,23 @@ public struct ProvenanceRecord: Codable, Equatable, Sendable {
         self.deviceModel = deviceModel
         self.osVersion = osVersion
         self.appVersion = appVersion
+        self.lightingEnvId = lightingEnvId
+        self.calibrationId = calibrationId
+        self.alloyGrade = alloyGrade
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.specimenId = try container.decodeIfPresent(String.self, forKey: .specimenId)
+        self.lotId = try container.decodeIfPresent(String.self, forKey: .lotId)
+        self.verificationMethod = try container.decodeIfPresent(String.self, forKey: .verificationMethod)
+        self.surfaceCondition = try container.decodeIfPresent(String.self, forKey: .surfaceCondition)
+        self.deviceModel = try container.decodeIfPresent(String.self, forKey: .deviceModel)
+        self.osVersion = try container.decodeIfPresent(String.self, forKey: .osVersion)
+        self.appVersion = try container.decodeIfPresent(String.self, forKey: .appVersion)
+        self.lightingEnvId = try container.decodeIfPresent(String.self, forKey: .lightingEnvId)
+        self.calibrationId = try container.decodeIfPresent(String.self, forKey: .calibrationId)
+        self.alloyGrade = try container.decodeIfPresent(String.self, forKey: .alloyGrade)
     }
 
     enum CodingKeys: String, CodingKey {
@@ -711,6 +782,9 @@ public struct ProvenanceRecord: Codable, Equatable, Sendable {
         case deviceModel = "device_model"
         case osVersion = "os_version"
         case appVersion = "app_version"
+        case lightingEnvId = "lighting_env_id"
+        case calibrationId = "calibration_id"
+        case alloyGrade = "alloy_grade"
     }
 }
 
