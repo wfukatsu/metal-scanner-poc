@@ -2,9 +2,13 @@ import Foundation
 
 public enum MetalScannerConstants {
     public static let schemaVersion = "1.0.0"
+    public static let schemaVersionV2 = "2.0.0"
     public static let localAlgorithmMethod = "rule_based_appearance_v1"
     public static let localAlgorithmVersion = "1.0.0"
+    public static let measurementAlgorithmVersion = "2.0.0"
     public static let disclaimerText = "本結果は外観・内蔵センサーに基づく一次推定であり、化学組成分析・材料証明・品質保証には使用できません。"
+    public static let quantityDisclaimerText = "本結果は写真・基準寸法・入力条件に基づく一次推定であり、取引用計量・材料証明・品質保証・自動加工指示には使用できません。"
+    public static let reuseDisclaimerText = "本結果は2D輪郭に基づく再利用候補の参考提示です。加工前に現物寸法・材質特性・熱影響部・腐食・欠陥を必ず確認してください。"
     public static let flashDeltaMeasurementNote = "sRGB/JPEG 中央ROIの画素統計差分（物理的な反射率ではありません）"
 }
 
@@ -716,14 +720,18 @@ public struct ScanRecord: Codable, Equatable, Sendable, Identifiable {
     public let schemaVersion: String
     public let scanId: String
     public let timestamp: Date
+    public let mode: ScannerMode
     public let images: ScanImages
     public let captureConditions: CaptureConditions
     public let features: FeatureSet
     public let localResult: LocalEstimationResult
+    public var coreMLResult: OnDeviceMLResult?
+    public var refinedResult: PrecisionRefinementResult?
     public var aiResult: ExternalAIResult
     public var comparison: ComparisonSummary
     public var groundTruth: GroundTruthRecord
     public var provenance: ProvenanceRecord?
+    public var manualCorrections: [ManualCorrectionEntry]
     public let disclaimer: String
 
     public var id: String { scanId }
@@ -732,42 +740,74 @@ public struct ScanRecord: Codable, Equatable, Sendable, Identifiable {
         schemaVersion: String = MetalScannerConstants.schemaVersion,
         scanId: String = UUID().uuidString.lowercased(),
         timestamp: Date = Date(),
+        mode: ScannerMode = .identify,
         images: ScanImages,
         captureConditions: CaptureConditions,
         features: FeatureSet,
         localResult: LocalEstimationResult,
+        coreMLResult: OnDeviceMLResult? = nil,
+        refinedResult: PrecisionRefinementResult? = nil,
         aiResult: ExternalAIResult = .notRequested,
         comparison: ComparisonSummary? = nil,
         groundTruth: GroundTruthRecord = .unconfirmed,
         provenance: ProvenanceRecord? = nil,
+        manualCorrections: [ManualCorrectionEntry] = [],
         disclaimer: String = MetalScannerConstants.disclaimerText
     ) {
         self.schemaVersion = schemaVersion
         self.scanId = scanId
         self.timestamp = timestamp
+        self.mode = mode
         self.images = images
         self.captureConditions = captureConditions
         self.features = features
         self.localResult = localResult
+        self.coreMLResult = coreMLResult
+        self.refinedResult = refinedResult
         self.aiResult = aiResult
         self.comparison = comparison ?? ComparisonSummary.evaluate(local: localResult, ai: aiResult)
         self.groundTruth = groundTruth
         self.provenance = provenance
+        self.manualCorrections = manualCorrections
         self.disclaimer = disclaimer
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try container.decode(String.self, forKey: .schemaVersion)
+        self.scanId = try container.decode(String.self, forKey: .scanId)
+        self.timestamp = try container.decode(Date.self, forKey: .timestamp)
+        self.mode = try container.decodeIfPresent(ScannerMode.self, forKey: .mode) ?? .identify
+        self.images = try container.decode(ScanImages.self, forKey: .images)
+        self.captureConditions = try container.decode(CaptureConditions.self, forKey: .captureConditions)
+        self.features = try container.decode(FeatureSet.self, forKey: .features)
+        self.localResult = try container.decode(LocalEstimationResult.self, forKey: .localResult)
+        self.coreMLResult = try container.decodeIfPresent(OnDeviceMLResult.self, forKey: .coreMLResult)
+        self.refinedResult = try container.decodeIfPresent(PrecisionRefinementResult.self, forKey: .refinedResult)
+        self.aiResult = try container.decode(ExternalAIResult.self, forKey: .aiResult)
+        self.comparison = try container.decode(ComparisonSummary.self, forKey: .comparison)
+        self.groundTruth = try container.decode(GroundTruthRecord.self, forKey: .groundTruth)
+        self.provenance = try container.decodeIfPresent(ProvenanceRecord.self, forKey: .provenance)
+        self.manualCorrections = try container.decodeIfPresent([ManualCorrectionEntry].self, forKey: .manualCorrections) ?? []
+        self.disclaimer = try container.decode(String.self, forKey: .disclaimer)
     }
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
         case scanId = "scan_id"
         case timestamp
+        case mode
         case images
         case captureConditions = "capture_conditions"
         case features
         case localResult = "local_result"
+        case coreMLResult = "coreml_result"
+        case refinedResult = "refined_result"
         case aiResult = "ai_result"
         case comparison
         case groundTruth = "ground_truth"
         case provenance
+        case manualCorrections = "manual_corrections"
         case disclaimer
     }
 }

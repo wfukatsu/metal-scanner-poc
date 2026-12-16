@@ -6,23 +6,23 @@ public struct CaptureView: View {
     @ObservedObject var viewModel: ScannerAppViewModel
     @ObservedObject var camera: CameraCaptureService
     @ObservedObject var magnetometer: MagnetometerService
+    @ObservedObject var trainer: OnDeviceCoreMLTrainer
 
     public init(viewModel: ScannerAppViewModel) {
         self.viewModel = viewModel
         self.camera = viewModel.cameraService
         self.magnetometer = viewModel.magnetometerService
+        self.trainer = viewModel.mlTrainer
     }
 
     public var body: some View {
         ScrollView {
-            VStack(spacing: 14) {
-                disclaimerBanner
-
+            VStack(spacing: 12) {
                 cameraSection
 
-                magnetometerSection
-
-                metadataQuickSection
+                if camera.permissionState == .authorized {
+                    liveEstimationCard
+                }
 
                 if let error = viewModel.captureErrorMessage {
                     HStack(alignment: .top, spacing: 8) {
@@ -55,24 +55,57 @@ public struct CaptureView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
 
+                magnetometerSection
+
+                metadataQuickSection
+
+                disclaimerBanner
+            }
+            .padding(.horizontal)
+            .padding(.top, 8)
+            .padding(.bottom, 16)
+        }
+        .safeAreaInset(edge: .bottom) {
+            bottomScanActionBar
+        }
+        .task {
+            await camera.refreshPermissionAndStartIfAuthorized()
+        }
+        .onAppear {
+            viewModel.setCaptureScreenVisible(true)
+        }
+        .onDisappear {
+            viewModel.setCaptureScreenVisible(false)
+        }
+        .sheet(isPresented: $viewModel.showResultSheet) {
+            NavigationStack {
+                ResultComparisonView(viewModel: viewModel)
+            }
+        }
+    }
+
+    private var bottomScanActionBar: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 10) {
                 Button {
                     Task {
                         await viewModel.performScan()
                     }
                 } label: {
-                    HStack {
+                    HStack(spacing: 8) {
                         if viewModel.isScanning {
                             ProgressView()
                                 .tint(.white)
-                            Text("通常光・フラッシュ連続撮影中...")
+                            Text("通常光・フラッシュ撮影中...")
                         } else {
-                            Image(systemName: "camera.shutter.button")
-                            Text("スキャン実行（通常光 + フラッシュ）")
+                            Image(systemName: "bolt.circle.fill")
+                            Text("スキャン実行（フラッシュ高精度）")
                         }
                     }
                     .font(.headline)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 14)
+                    .padding(.vertical, 12)
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(viewModel.isScanning || camera.permissionState != .authorized)
@@ -81,35 +114,18 @@ public struct CaptureView: View {
                     Button {
                         viewModel.showResultSheet = true
                     } label: {
-                        Label("直前のスキャン結果・比較を表示", systemImage: "doc.text.magnifyingglass")
-                            .frame(maxWidth: .infinity)
+                        Image(systemName: "doc.text.magnifyingglass")
+                            .font(.headline)
+                            .padding(.vertical, 12)
+                            .padding(.horizontal, 4)
                     }
                     .buttonStyle(.bordered)
+                    .accessibilityLabel("直前のスキャン結果を表示")
                 }
             }
-            .padding()
-        }
-        .navigationTitle("Metal Scanner PoC")
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    viewModel.showSettings = true
-                } label: {
-                    Image(systemName: "gearshape")
-                }
-                .accessibilityLabel("外部AI設定")
-            }
-        }
-        .task {
-            await camera.refreshPermissionAndStartIfAuthorized()
-        }
-        .sheet(isPresented: $viewModel.showSettings) {
-            SettingsView(viewModel: viewModel)
-        }
-        .sheet(isPresented: $viewModel.showResultSheet) {
-            NavigationStack {
-                ResultComparisonView(viewModel: viewModel)
-            }
+            .padding(.horizontal)
+            .padding(.vertical, 10)
+            .background(.ultraThinMaterial)
         }
     }
 
@@ -131,34 +147,67 @@ public struct CaptureView: View {
     private var cameraSection: some View {
         switch camera.permissionState {
         case .authorized:
-            ZStack(alignment: .bottomLeading) {
-                CameraPreviewView(session: camera.session, roi: .defaultCenter)
-                    .frame(height: 320)
+            ZStack {
+                CameraPreviewView(previewLayer: camera.previewLayer, roi: .defaultCenter)
+                    .frame(height: 270)
 
-                HStack(spacing: 8) {
-                    Label(
-                        camera.isFlashSupported ? "フラッシュ対応" : "フラッシュ非対応",
-                        systemImage: camera.isFlashSupported ? "bolt.fill" : "bolt.slash"
-                    )
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.black.opacity(0.65))
-                    .foregroundStyle(camera.isFlashSupported ? .yellow : .orange)
-                    .clipShape(Capsule())
+                VStack {
+                    HStack {
+                        LiveEstimateBadgeView(
+                            liveStore: viewModel.livePreviewStore,
+                            isEnabled: viewModel.isLiveDetectionEnabled
+                        )
+                        Spacer()
+                        Text(viewModel.isLiveDetectionEnabled ? (trainer.metadata.isTrained ? "LIVE NPU" : "LIVE 光学") : "LIVE OFF")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.black.opacity(0.65))
+                            .foregroundStyle(viewModel.isLiveDetectionEnabled ? .cyan : .gray)
+                            .clipShape(Capsule())
+                    }
+                    .padding(10)
 
-                    Label(
-                        viewModel.gatewaySettings.isConfigured ? "外部AI設定済（同意後送信）" : "オフライン動作",
-                        systemImage: viewModel.gatewaySettings.isConfigured ? "network" : "wifi.slash"
-                    )
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.black.opacity(0.65))
-                    .foregroundStyle(.white)
-                    .clipShape(Capsule())
+                    Spacer()
+
+                    HStack(spacing: 8) {
+                        Label(
+                            camera.isFlashSupported ? "フラッシュ対応" : "フラッシュ非対応",
+                            systemImage: camera.isFlashSupported ? "bolt.fill" : "bolt.slash"
+                        )
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.65))
+                        .foregroundStyle(camera.isFlashSupported ? .yellow : .orange)
+                        .clipShape(Capsule())
+
+                        Label(
+                            trainer.metadata.isTrained ? "NPUモデル稼働中" : "NPU未学習",
+                            systemImage: "cpu.fill"
+                        )
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.65))
+                        .foregroundStyle(trainer.metadata.isTrained ? .cyan : .gray)
+                        .clipShape(Capsule())
+
+                        Label(
+                            viewModel.gatewaySettings.isConfigured ? "外部AI設定済" : "オフライン",
+                            systemImage: viewModel.gatewaySettings.isConfigured ? "network" : "wifi.slash"
+                        )
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.65))
+                        .foregroundStyle(.white)
+                        .clipShape(Capsule())
+
+                        Spacer(minLength: 0)
+                    }
+                    .padding(10)
                 }
-                .padding(10)
             }
 
         case .denied, .restricted:
@@ -215,6 +264,13 @@ public struct CaptureView: View {
             .background(Color(.secondarySystemBackground))
             .clipShape(RoundedRectangle(cornerRadius: 14))
         }
+    }
+
+    private var liveEstimationCard: some View {
+        LiveEstimationCardView(
+            liveStore: viewModel.livePreviewStore,
+            isEnabled: $viewModel.isLiveDetectionEnabled
+        )
     }
 
     private var magnetometerSection: some View {
@@ -276,6 +332,118 @@ public struct CaptureView: View {
             .padding(.top, 6)
         }
         .font(.subheadline)
+        .padding(12)
+        .background(Color(.secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+/// Isolated observer for the live HUD pill so 2Hz inference updates never re-render `ModeHomeView` or `CameraPreviewView`.
+private struct LiveEstimateBadgeView: View {
+    @ObservedObject var liveStore: LivePreviewStore
+    let isEnabled: Bool
+
+    var body: some View {
+        if isEnabled, let live = liveStore.estimate {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(live.predictedClass == .unknown ? Color.orange : Color.green)
+                    .frame(width: 8, height: 8)
+                Text(live.predictedClass.displayNameJa)
+                    .font(.caption.bold())
+                Text(String(format: "%.0f%%", live.score * 100))
+                    .font(.caption.bold().monospacedDigit())
+                    .foregroundStyle(.cyan)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color.black.opacity(0.75))
+            .foregroundStyle(.white)
+            .clipShape(Capsule())
+        }
+    }
+}
+
+private struct LiveEstimationCardView: View {
+    @ObservedObject var liveStore: LivePreviewStore
+    @Binding var isEnabled: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("かざしリアルタイム判定（通常光）", systemImage: "viewfinder.circle.fill")
+                    .font(.subheadline.bold())
+                Spacer()
+                Toggle("LIVE", isOn: $isEnabled)
+                    .labelsHidden()
+                    .controlSize(.mini)
+            }
+
+            if !isEnabled {
+                Text("ライブ判定はオフです。オンにするとカメラをかざすだけで金属種別とスコアをリアルタイム表示します。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if let live = liveStore.estimate {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(live.predictedClass.displayNameJa)
+                        .font(.title3.bold())
+                        .foregroundStyle(live.predictedClass == .unknown ? .orange : .primary)
+                    Text("(\(live.predictedClass.rawValue))")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text(String(format: "スコア %.0f%%", live.score * 100))
+                            .font(.headline.monospacedDigit())
+                            .foregroundStyle(live.predictedClass == .unknown ? .orange : Color.accentColor)
+                        Text(String(format: "%.1f ms", live.inferenceDurationMs))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                ProgressView(value: min(1.0, max(0.0, live.score)))
+                    .tint(live.predictedClass == .unknown ? .orange : Color.accentColor)
+
+                if !live.topCandidates.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(live.source.displayNameJa)
+                                .font(.caption2.bold())
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("※未校正スコア")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(live.topCandidates) { cand in
+                            HStack(spacing: 8) {
+                                Text(cand.materialClass.displayNameJa)
+                                    .font(.caption2)
+                                    .frame(width: 78, alignment: .leading)
+                                ProgressView(value: min(1.0, max(0.0, cand.score)))
+                                Text(String(format: "%.0f%%", cand.score * 100))
+                                    .font(.caption2.monospacedDigit())
+                                    .frame(width: 34, alignment: .trailing)
+                            }
+                        }
+                    }
+                }
+
+                Text(live.hintText)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("中央ROIに試料をかざすとリアルタイムで金属種別とスコアを推定します...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
         .background(Color(.secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 12))

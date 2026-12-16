@@ -17,27 +17,34 @@ targets:
     deploymentTarget: "18.0"
     sources:
       - path: Sources
+      - path: Resources/Assets.xcassets
+      - path: Resources/MetalMaterialClassifier.mlmodel
     info:
       path: Resources/Info.plist
       properties:
+        CFBundleDevelopmentRegion: ja
         CFBundleDisplayName: Metal Scanner PoC
-        CFBundleShortVersionString: "0.1.0"
-        CFBundleVersion: "1"
+        CFBundleShortVersionString: "0.2.0"
+        CFBundleVersion: "2"
+        LSRequiresIPhoneOS: true
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
-        NSCameraUsageDescription: 試料表面を通常光とフラッシュで撮影し、中央ROIから外観特徴量を抽出するために背面カメラを使用します。
+        NSCameraUsageDescription: 試料表面の材質識別や金属材料の残量計測（基準マーカー・輪郭撮影）のために背面カメラを使用します。
         NSMotionUsageDescription: 試料接近時の磁場変化（基準値との差分）を参考特徴量として記録するために磁気センサーを使用します。
+        NSPhotoLibraryUsageDescription: 既存の撮影写真から残量計測やラベルOCRを行うために写真ライブラリへアクセスします。
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.metalscanner.poc
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        COREML_CODEGEN_LANGUAGE: None
         SWIFT_VERSION: "6.0"
         TARGETED_DEVICE_FAMILY: "1"
         GENERATE_INFOPLIST_FILE: NO
-        MARKETING_VERSION: "0.1.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "0.2.0"
+        CURRENT_PROJECT_VERSION: "2"
     dependencies:
       - package: MetalScannerCore
         product: MetalScannerCore

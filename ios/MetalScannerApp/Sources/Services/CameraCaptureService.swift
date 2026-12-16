@@ -1,5 +1,6 @@
 @preconcurrency import AVFoundation
 import CoreGraphics
+import CoreImage
 import Foundation
 import MetalScannerCore
 import UIKit
@@ -49,11 +50,21 @@ public struct DualCaptureOutput: Sendable {
     public let conditions: CaptureConditions
 }
 
+public struct FullFrameCaptureOutput: Sendable {
+    public let cgImage: CGImage
+    public let jpegData: Data
+    public let width: Int
+    public let height: Int
+}
+
 /// Manages the rear camera live preview, best-effort exposure/WB/focus locking,
 /// and sequential ambient + flash capture (FR-01, FR-02, FR-03, AT-02, AT-09).
 @MainActor
 public final class CameraCaptureService: NSObject, ObservableObject {
     public let session = AVCaptureSession()
+    /// Single shared preview layer attached once to `session` so switching modes/tabs
+    /// only reparents a `CALayer` (<0.1ms) without stalling AVFoundation on the main thread.
+    public let previewLayer: AVCaptureVideoPreviewLayer
 
     @Published public private(set) var permissionState: CameraPermissionState = .notDetermined
     @Published public private(set) var isSessionRunning: Bool = false
@@ -61,8 +72,18 @@ public final class CameraCaptureService: NSObject, ObservableObject {
     @Published public private(set) var lastConstraints: [String] = []
     @Published public private(set) var setupErrorMessage: String? = nil
 
+    public override init() {
+        let layer = AVCaptureVideoPreviewLayer(session: session)
+        layer.videoGravity = .resizeAspectFill
+        self.previewLayer = layer
+        super.init()
+    }
+
     private let sessionQueue = DispatchQueue(label: "com.example.metalscanner.camera.session")
+    private let videoOutputQueue = DispatchQueue(label: "com.example.metalscanner.camera.video", qos: .utility)
     private let photoOutput = AVCapturePhotoOutput()
+    private let videoOutput = AVCaptureVideoDataOutput()
+    private let liveFrameDelegate = LiveVideoFrameDelegate()
     private var videoDevice: AVCaptureDevice?
     private var isConfigured = false
     private var isCapturing = false
@@ -70,25 +91,47 @@ public final class CameraCaptureService: NSObject, ObservableObject {
 
     private let featureExtractor = FeatureExtractor()
 
+    /// Configures a throttled central-ROI frame callback for real-time live preview inference.
+    public func setLiveFrameHandler(
+        roi: ROIRectNormalized = .defaultCenter,
+        minInterval: TimeInterval = 0.45,
+        handler: (@Sendable (CGImage) -> Void)?
+    ) {
+        liveFrameDelegate.configure(roi: roi, minInterval: minInterval, handler: handler)
+    }
+
+    public func setLiveFrameStreamingPaused(_ paused: Bool) {
+        liveFrameDelegate.setUserPaused(paused)
+    }
+
     public func refreshPermissionAndStartIfAuthorized() async {
+        // Fast path: already authorized, configured, and running — avoid redundant queue hops or SwiftUI publishes.
+        if permissionState == .authorized && isConfigured && isSessionRunning {
+            return
+        }
+
         let status = AVCaptureDevice.authorizationStatus(for: .video)
         switch status {
         case .authorized:
-            permissionState = .authorized
+            if permissionState != .authorized {
+                permissionState = .authorized
+            }
             await configureAndStartSession()
         case .notDetermined:
-            permissionState = .notDetermined
+            if permissionState != .notDetermined {
+                permissionState = .notDetermined
+            }
             let granted = await AVCaptureDevice.requestAccess(for: .video)
             permissionState = granted ? .authorized : .denied
             if granted {
                 await configureAndStartSession()
             }
         case .denied:
-            permissionState = .denied
+            if permissionState != .denied { permissionState = .denied }
         case .restricted:
-            permissionState = .restricted
+            if permissionState != .restricted { permissionState = .restricted }
         @unknown default:
-            permissionState = .denied
+            if permissionState != .denied { permissionState = .denied }
         }
     }
 
@@ -110,6 +153,9 @@ public final class CameraCaptureService: NSObject, ObservableObject {
 
         let captureSession = session
         let output = photoOutput
+        let videoOut = videoOutput
+        let frameDelegate = liveFrameDelegate
+        let videoQueue = videoOutputQueue
 
         let configResult: Result<(AVCaptureDevice, Bool), CameraCaptureError> = await withCheckedContinuation { continuation in
             sessionQueue.async {
@@ -137,6 +183,20 @@ public final class CameraCaptureService: NSObject, ObservableObject {
                         captureSession.addOutput(output)
                         output.maxPhotoQualityPrioritization = .balanced
                     }
+
+                    if captureSession.canAddOutput(videoOut) {
+                        videoOut.alwaysDiscardsLateVideoFrames = true
+                        videoOut.videoSettings = [
+                            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+                        ]
+                        videoOut.setSampleBufferDelegate(frameDelegate, queue: videoQueue)
+                        captureSession.addOutput(videoOut)
+                        if let conn = videoOut.connection(with: .video),
+                           conn.isVideoRotationAngleSupported(90) {
+                            conn.videoRotationAngle = 90
+                        }
+                    }
+
                     captureSession.commitConfiguration()
                     continuation.resume(returning: .success((device, device.hasFlash)))
                 } catch {
@@ -170,7 +230,8 @@ public final class CameraCaptureService: NSObject, ObservableObject {
             }
             let running = captureSession.isRunning
             Task { @MainActor [weak self] in
-                self?.isSessionRunning = running
+                guard let self, self.isSessionRunning != running else { return }
+                self.isSessionRunning = running
             }
         }
     }
@@ -192,8 +253,10 @@ public final class CameraCaptureService: NSObject, ObservableObject {
         }
 
         isCapturing = true
+        liveFrameDelegate.setCaptureSuspended(true)
         defer {
             isCapturing = false
+            liveFrameDelegate.setCaptureSuspended(false)
             unlockCameraParameters(device: device)
         }
 
@@ -206,13 +269,14 @@ public final class CameraCaptureService: NSObject, ObservableObject {
         // Small pause to keep hardware pipeline settled between shots
         try? await Task.sleep(nanoseconds: 120_000_000)
 
-        // 3. Capture flash photo (flash ON if supported; record constraint if unsupported per AT-09)
+        // 3. Capture flash photo (flash ON if supported and available; record constraint otherwise per AT-09)
         var constraints = lockResult.constraints
         let flashSupported = device.hasFlash && photoOutput.supportedFlashModes.contains(.on)
+        let flashAvailable = flashSupported && device.isFlashAvailable
         let flashData: Data
         let flashFired: Bool
 
-        if flashSupported {
+        if flashAvailable {
             do {
                 flashData = try await captureSinglePhoto(flashMode: .on)
                 flashFired = true
@@ -221,7 +285,11 @@ public final class CameraCaptureService: NSObject, ObservableObject {
                 throw error
             }
         } else {
-            constraints.append("フラッシュ非対応端末のため、2枚目もフラッシュなしで撮影しました。")
+            if !flashSupported {
+                constraints.append("フラッシュ非対応端末のため、2枚目もフラッシュなしで撮影しました。")
+            } else {
+                constraints.append("フラッシュが一時的に利用不可（発熱等）のため、2枚目もフラッシュなしで撮影しました。")
+            }
             flashData = try await captureSinglePhoto(flashMode: .off)
             flashFired = false
         }
@@ -249,6 +317,45 @@ public final class CameraCaptureService: NSObject, ObservableObject {
             height: ambientROI.cgImage.height,
             roi: roi,
             conditions: conditions
+        )
+    }
+
+    /// Captures a single full-frame ambient photo for Remaining Quantity Measurement mode (COM-03).
+    public func captureFullFramePhoto(maxDimension: Int = 1280) async throws -> FullFrameCaptureOutput {
+        guard permissionState == .authorized else {
+            throw CameraCaptureError.permissionDenied
+        }
+        guard isConfigured else {
+            throw CameraCaptureError.cameraUnavailable
+        }
+        guard isSessionRunning else {
+            throw CameraCaptureError.sessionNotRunning
+        }
+        guard !isCapturing else {
+            throw CameraCaptureError.captureInProgress
+        }
+
+        isCapturing = true
+        liveFrameDelegate.setCaptureSuspended(true)
+        defer {
+            isCapturing = false
+            liveFrameDelegate.setCaptureSuspended(false)
+        }
+
+        let rawData = try await captureSinglePhoto(flashMode: .off)
+        guard let uiImage = UIImage(data: rawData),
+              let uprightCG = renderUprightCGImage(uiImage) else {
+            throw CameraCaptureError.photoEncodingFailed("JPEGのデコードに失敗しました")
+        }
+        let resized = resizeIfNeeded(uprightCG, maxDimension: maxDimension) ?? uprightCG
+        guard let jpeg = UIImage(cgImage: resized).jpegData(compressionQuality: 0.85) else {
+            throw CameraCaptureError.photoEncodingFailed("フルフレームJPEGのエンコードに失敗しました")
+        }
+        return FullFrameCaptureOutput(
+            cgImage: resized,
+            jpegData: jpeg,
+            width: resized.width,
+            height: resized.height
         )
     }
 
@@ -327,6 +434,7 @@ public final class CameraCaptureService: NSObject, ObservableObject {
 
     private func captureSinglePhoto(flashMode: AVCaptureDevice.FlashMode) async throws -> Data {
         let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
+        settings.photoQualityPrioritization = .balanced
         if photoOutput.supportedFlashModes.contains(flashMode) {
             settings.flashMode = flashMode
         } else {
@@ -405,10 +513,23 @@ public final class CameraCaptureService: NSObject, ObservableObject {
 }
 
 private final class SinglePhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var didComplete = false
     private let completion: @Sendable (Result<Data, Error>) -> Void
 
     init(completion: @escaping @Sendable (Result<Data, Error>) -> Void) {
         self.completion = completion
+    }
+
+    private func completeOnce(_ result: Result<Data, Error>) {
+        let shouldCall: Bool = lock.withLock {
+            guard !didComplete else { return false }
+            didComplete = true
+            return true
+        }
+        if shouldCall {
+            completion(result)
+        }
     }
 
     func photoOutput(
@@ -417,13 +538,99 @@ private final class SinglePhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureD
         error: Error?
     ) {
         if let error {
-            completion(.failure(CameraCaptureError.photoEncodingFailed(error.localizedDescription)))
+            completeOnce(.failure(CameraCaptureError.photoEncodingFailed(error.localizedDescription)))
             return
         }
         guard let data = photo.fileDataRepresentation() else {
-            completion(.failure(CameraCaptureError.photoEncodingFailed("空の画像データです")))
+            completeOnce(.failure(CameraCaptureError.photoEncodingFailed("空の画像データです")))
             return
         }
-        completion(.success(data))
+        completeOnce(.success(data))
+    }
+}
+
+/// Non-MainActor `AVCaptureVideoDataOutputSampleBufferDelegate` that throttles camera frames,
+/// crops the central ROI, and delivers compact upright `CGImage` frames for live NPU/optical estimation.
+private final class LiveVideoFrameDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private var roi: ROIRectNormalized = .defaultCenter
+    private var minInterval: TimeInterval = 0.45
+    private var lastEmitTime: CFAbsoluteTime = 0
+    private var isUserPaused: Bool = false
+    private var isCaptureSuspended: Bool = false
+    private var handler: (@Sendable (CGImage) -> Void)?
+
+    func configure(
+        roi: ROIRectNormalized,
+        minInterval: TimeInterval,
+        handler: (@Sendable (CGImage) -> Void)?
+    ) {
+        lock.withLock {
+            self.roi = roi
+            self.minInterval = max(0.15, minInterval)
+            self.handler = handler
+        }
+    }
+
+    func setUserPaused(_ paused: Bool) {
+        lock.withLock {
+            self.isUserPaused = paused
+        }
+    }
+
+    func setCaptureSuspended(_ suspended: Bool) {
+        lock.withLock {
+            self.isCaptureSuspended = suspended
+        }
+    }
+
+    func captureOutput(
+        _ output: AVCaptureOutput,
+        didOutput sampleBuffer: CMSampleBuffer,
+        from connection: AVCaptureConnection
+    ) {
+        let now = CFAbsoluteTimeGetCurrent()
+        let snapshot: (ROIRectNormalized, (@Sendable (CGImage) -> Void))? = lock.withLock {
+            guard !isUserPaused, !isCaptureSuspended, let handler else {
+                return nil
+            }
+            guard (now - lastEmitTime) >= minInterval else {
+                return nil
+            }
+            lastEmitTime = now
+            return (roi, handler)
+        }
+
+        guard let (activeROI, callback) = snapshot,
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            return
+        }
+
+        let fullImage = CIImage(cvPixelBuffer: pixelBuffer)
+        let extent = fullImage.extent
+        guard extent.width > 8, extent.height > 8 else { return }
+
+        // CIImage uses bottom-left origin; flip Y from top-left normalized ROI.
+        let cropRect = CGRect(
+            x: extent.origin.x + extent.width * activeROI.x,
+            y: extent.origin.y + extent.height * (1.0 - activeROI.y - activeROI.height),
+            width: extent.width * activeROI.width,
+            height: extent.height * activeROI.height
+        ).intersection(extent).integral
+
+        guard cropRect.width > 4, cropRect.height > 4 else { return }
+
+        var cropped = fullImage.cropped(to: cropRect)
+        let maxSide = max(cropRect.width, cropRect.height)
+        if maxSide > 256.0 {
+            let scale = 256.0 / maxSide
+            cropped = cropped.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        }
+
+        guard let cgImage = ciContext.createCGImage(cropped, from: cropped.extent) else {
+            return
+        }
+        callback(cgImage)
     }
 }

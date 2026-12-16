@@ -3,79 +3,140 @@ import MetalScannerCore
 import SwiftUI
 import UIKit
 
-/// Hosts an `AVCaptureVideoPreviewLayer` with a central ROI reticle overlay (FR-01).
+/// Hosts the single shared `AVCaptureVideoPreviewLayer` owned by `CameraCaptureService`
+/// with an optional lightweight single-pass central ROI reticle overlay (FR-01).
+/// Reparenting an existing `CALayer` avoids AVFoundation main-thread session stalls when switching modes or tabs.
 public struct CameraPreviewView: View {
-    public let session: AVCaptureSession
+    public let previewLayer: AVCaptureVideoPreviewLayer
     public let roi: ROIRectNormalized
+    public let showROIOverlay: Bool
 
-    public init(session: AVCaptureSession, roi: ROIRectNormalized = .defaultCenter) {
-        self.session = session
+    public init(
+        previewLayer: AVCaptureVideoPreviewLayer,
+        roi: ROIRectNormalized = .defaultCenter,
+        showROIOverlay: Bool = true
+    ) {
+        self.previewLayer = previewLayer
         self.roi = roi
+        self.showROIOverlay = showROIOverlay
     }
 
     public var body: some View {
         GeometryReader { geometry in
             ZStack {
-                CameraPreviewLayerView(session: session)
+                SharedPreviewLayerHostView(previewLayer: previewLayer)
 
-                // Darkened mask outside central ROI + sharp ROI guide border
-                let roiWidth = geometry.size.width * roi.width
-                let roiHeight = geometry.size.height * roi.height
-                let roiSize = min(roiWidth, roiHeight)
+                if showROIOverlay {
+                    let roiWidth = geometry.size.width * roi.width
+                    let roiHeight = geometry.size.height * roi.height
+                    let roiSize = min(roiWidth, roiHeight)
 
-                Rectangle()
-                    .fill(Color.black.opacity(0.35))
-                    .mask(
-                        Rectangle()
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10)
-                                    .frame(width: roiSize, height: roiSize)
-                                    .blendMode(.destinationOut)
-                            )
-                            .compositingGroup()
-                    )
+                    // Single-pass even-odd cutout mask (no offscreen compositingGroup pass).
+                    ROICutoutShape(cutoutSize: roiSize, cornerRadius: 10)
+                        .fill(Color.black.opacity(0.35), style: FillStyle(eoFill: true))
+                        .allowsHitTesting(false)
 
-                RoundedRectangle(cornerRadius: 10)
-                    .stroke(Color.yellow, lineWidth: 2.5)
-                    .frame(width: roiSize, height: roiSize)
-                    .overlay(alignment: .top) {
-                        Text("中央ROI（試料を配置）")
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.black.opacity(0.75))
-                            .foregroundStyle(.yellow)
-                            .clipShape(Capsule())
-                            .offset(y: -26)
-                    }
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(Color.yellow, lineWidth: 2.5)
+                        .frame(width: roiSize, height: roiSize)
+                        .allowsHitTesting(false)
+                        .overlay(alignment: .top) {
+                            Text("中央ROI（試料を配置）")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.black.opacity(0.75))
+                                .foregroundStyle(.yellow)
+                                .clipShape(Capsule())
+                                .offset(y: -26)
+                        }
+                }
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 14))
     }
 }
 
-private struct CameraPreviewLayerView: UIViewRepresentable {
-    let session: AVCaptureSession
+private struct ROICutoutShape: Shape {
+    let cutoutSize: CGFloat
+    let cornerRadius: CGFloat
 
-    func makeUIView(context: Context) -> PreviewContainerView {
-        let view = PreviewContainerView()
-        view.previewLayer.session = session
-        view.previewLayer.videoGravity = .resizeAspectFill
-        return view
-    }
-
-    func updateUIView(_ uiView: PreviewContainerView, context: Context) {
-        uiView.previewLayer.session = session
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.addRect(rect)
+        let innerRect = CGRect(
+            x: rect.midX - cutoutSize / 2,
+            y: rect.midY - cutoutSize / 2,
+            width: cutoutSize,
+            height: cutoutSize
+        )
+        path.addRoundedRect(in: innerRect, cornerSize: CGSize(width: cornerRadius, height: cornerRadius))
+        return path
     }
 }
 
-private final class PreviewContainerView: UIView {
-    override class var layerClass: AnyClass {
-        AVCaptureVideoPreviewLayer.self
+private struct SharedPreviewLayerHostView: UIViewRepresentable {
+    let previewLayer: AVCaptureVideoPreviewLayer
+
+    func makeUIView(context: Context) -> PreviewHostContainerView {
+        let view = PreviewHostContainerView()
+        view.attach(previewLayer: previewLayer)
+        return view
     }
 
-    var previewLayer: AVCaptureVideoPreviewLayer {
-        // swiftlint:disable:next force_cast
-        layer as! AVCaptureVideoPreviewLayer
+    func updateUIView(_ uiView: PreviewHostContainerView, context: Context) {
+        if uiView.window != nil {
+            uiView.attach(previewLayer: previewLayer)
+        }
+    }
+
+    static func dismantleUIView(_ uiView: PreviewHostContainerView, coordinator: ()) {
+        uiView.detachIfOwned()
+    }
+}
+
+private final class PreviewHostContainerView: UIView {
+    private weak var hostedLayer: AVCaptureVideoPreviewLayer?
+
+    func attach(previewLayer: AVCaptureVideoPreviewLayer) {
+        hostedLayer = previewLayer
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if previewLayer.superlayer !== self.layer {
+            self.layer.insertSublayer(previewLayer, at: 0)
+        }
+        if previewLayer.frame != self.bounds && self.bounds.width > 0 && self.bounds.height > 0 {
+            previewLayer.frame = self.bounds
+        }
+        CATransaction.commit()
+    }
+
+    func detachIfOwned() {
+        if let hosted = hostedLayer, hosted.superlayer === self.layer {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            hosted.removeFromSuperlayer()
+            CATransaction.commit()
+        }
+        hostedLayer = nil
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil, let hosted = hostedLayer {
+            attach(previewLayer: hosted)
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard let hosted = hostedLayer, window != nil else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if hosted.superlayer !== self.layer {
+            self.layer.insertSublayer(hosted, at: 0)
+        }
+        hosted.frame = self.bounds
+        CATransaction.commit()
     }
 }

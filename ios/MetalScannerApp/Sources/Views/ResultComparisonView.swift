@@ -22,7 +22,13 @@ public struct ResultComparisonView: View {
 
                         roiPreviewCard(scan)
 
+                        if let refined = scan.refinedResult {
+                            precisionRefinementCard(refined)
+                        }
+
                         localResultCard(scan)
+
+                        coreMLResultCard(scan)
 
                         externalAICard(scan)
 
@@ -138,6 +144,119 @@ public struct ResultComparisonView: View {
         }
     }
 
+    private func precisionRefinementCard(_ refined: PrecisionRefinementResult) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("フラッシュ高精度スキャン判定", systemImage: "bolt.shield.fill")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(.indigo)
+                Spacer()
+                Text(String(format: "スコア %.0f%%", refined.score * 100))
+                    .font(.headline.monospacedDigit())
+                    .foregroundStyle(refined.predictedClass == .unknown ? .orange : .indigo)
+            }
+
+            HStack {
+                Text(refined.predictedClass.displayNameJa)
+                    .font(.title2.bold())
+                    .foregroundStyle(refined.predictedClass == .unknown ? .orange : .primary)
+                Text("(\(refined.predictedClass.rawValue))")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 6) {
+                if refined.flashFired {
+                    refinementBadge("フラッシュ発光", systemImage: "bolt.fill", color: .orange)
+                }
+                if refined.usedCoreMLNPU {
+                    refinementBadge("NPU 2画像", systemImage: "cpu.fill", color: .blue)
+                }
+                if refined.usedMagneticField {
+                    refinementBadge("磁場差反映", systemImage: "dot.radiowaves.left.and.right", color: .teal)
+                }
+            }
+
+            if let before = refined.liveEstimateBeforeFlash {
+                let deltaPct = Int(((refined.score - before.score) * 100.0).rounded())
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("かざし判定（通常光）")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text(String(format: "%@ %.0f%%", before.predictedClass.displayNameJa, before.score * 100))
+                            .font(.caption.bold().monospacedDigit())
+                    }
+                    Spacer()
+                    Image(systemName: "arrow.right")
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text("フラッシュ高精度")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 4) {
+                            Text(String(format: "%@ %.0f%%", refined.predictedClass.displayNameJa, refined.score * 100))
+                                .font(.caption.bold().monospacedDigit())
+                            if deltaPct != 0 {
+                                Text(deltaPct > 0 ? "+\(deltaPct)pt" : "\(deltaPct)pt")
+                                    .font(.caption2.bold().monospacedDigit())
+                                    .foregroundStyle(deltaPct > 0 ? .green : .orange)
+                            }
+                        }
+                    }
+                }
+                .padding(8)
+                .background(Color(.tertiarySystemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+
+            if !refined.topCandidates.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("上位候補スコア（未校正・参考値）")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    ForEach(refined.topCandidates) { cand in
+                        HStack(spacing: 8) {
+                            Text(cand.materialClass.displayNameJa)
+                                .font(.caption2)
+                                .frame(width: 78, alignment: .leading)
+                            ProgressView(value: min(1.0, max(0.0, cand.score)))
+                                .tint(.indigo)
+                            Text(String(format: "%.0f%%", cand.score * 100))
+                                .font(.caption2.monospacedDigit())
+                                .frame(width: 34, alignment: .trailing)
+                        }
+                    }
+                }
+            }
+
+            ForEach(refined.refinementNotes, id: \.self) { note in
+                Text("• \(note)")
+                    .font(.caption)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(Color.indigo.opacity(0.08))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(Color.indigo.opacity(0.25), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func refinementBadge(_ title: String, systemImage: String, color: Color) -> some View {
+        Label(title, systemImage: systemImage)
+            .font(.caption2.bold())
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.15))
+            .foregroundStyle(color)
+            .clipShape(Capsule())
+    }
+
     private func localResultCard(_ scan: ScanRecord) -> some View {
         let local = scan.localResult
         return VStack(alignment: .leading, spacing: 8) {
@@ -167,6 +286,86 @@ public struct ResultComparisonView: View {
             ForEach(local.rationale, id: \.self) { line in
                 Text("• \(line)")
                     .font(.caption)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(Color(.secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func coreMLResultCard(_ scan: ScanRecord) -> some View {
+        let ml = scan.coreMLResult ?? .notTrained()
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("オンデバイス Core ML 推定（NPU）", systemImage: "cpu.fill")
+                    .font(.subheadline.bold())
+                Spacer()
+                if let ms = ml.inferenceDurationMs {
+                    Text(String(format: "%.1f ms", ms))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            switch ml.status {
+            case .notTrained:
+                Text("未学習: 「学習モード」タブで2クラス以上のデータを登録して学習すると、NPU によるオンデバイス判定が自動で比較表示されます。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+            case .predicted:
+                HStack {
+                    Text(ml.predictedClass?.displayNameJa ?? "判定不能")
+                        .font(.title3.bold())
+                        .foregroundStyle(ml.predictedClass == .unknown ? .orange : .primary)
+                    if let code = ml.predictedClass?.rawValue {
+                        Text("(\(code))")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Text("演算基盤: \(ml.computeBackend) / 学習済 \(ml.trainedClassCount)クラス・\(ml.trainedSampleCount)件")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                let topScores = ml.classScores
+                    .compactMap { key, score -> (MaterialClass, Double)? in
+                        guard let mat = MaterialClass(rawValue: key), mat != .unknown else { return nil }
+                        return (mat, score)
+                    }
+                    .sorted { $0.1 > $1.1 }
+                    .prefix(3)
+
+                if !topScores.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("上位モデル出力スコア（未校正・参考値）")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        ForEach(Array(topScores), id: \.0.rawValue) { mat, score in
+                            HStack(spacing: 8) {
+                                Text(mat.displayNameJa)
+                                    .font(.caption2)
+                                    .frame(width: 78, alignment: .leading)
+                                ProgressView(value: min(1.0, max(0.0, score)))
+                                Text(String(format: "%.2f", score))
+                                    .font(.caption2.monospacedDigit())
+                                    .frame(width: 34, alignment: .trailing)
+                            }
+                        }
+                    }
+                }
+
+                ForEach(ml.rationale, id: \.self) { line in
+                    Text("• \(line)")
+                        .font(.caption)
+                }
+
+            case .failed:
+                Label(ml.errorMessage ?? "Core ML 推論に失敗しました。", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -297,6 +496,8 @@ public struct ResultComparisonView: View {
             HStack {
                 Text("ローカル: \(comp.localPredictedClass.displayNameJa)")
                 Spacer()
+                Text("NPU: \(scan.coreMLResult?.predictedClass?.displayNameJa ?? "未学習")")
+                Spacer()
                 Text("外部AI: \(comp.aiPredictedClass?.displayNameJa ?? "未取得")")
             }
             .font(.caption)
@@ -399,6 +600,44 @@ public struct ResultComparisonView: View {
                         .font(.caption.bold())
                         .foregroundStyle(.secondary)
                 }
+            }
+
+            if let confirmedClass = selectedGroundTruth, confirmedClass != .unknown {
+                Button {
+                    try? viewModel.handoffConfirmedMaterialToMeasure(
+                        confirmedClass: confirmedClass,
+                        grade: groundTruthNote.isEmpty ? nil : groundTruthNote
+                    )
+                } label: {
+                    Label("確認済み材質（\(confirmedClass.displayNameJa)）を残量計測へ引継ぐ", systemImage: "arrow.right.circle.fill")
+                        .font(.caption.bold())
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.green)
+
+                Button {
+                    Task {
+                        await viewModel.addCurrentScanToTrainingDataset(label: confirmedClass)
+                    }
+                } label: {
+                    HStack {
+                        if viewModel.isCapturingTrainingSample {
+                            ProgressView()
+                            Text("NPU特徴抽出・学習データ追加中...")
+                        } else if viewModel.addedCurrentScanToTraining {
+                            Image(systemName: "checkmark.circle.fill")
+                            Text("学習データに追加済み（学習モードで再学習できます）")
+                        } else {
+                            Image(systemName: "cpu.fill")
+                            Text("このスキャンを「\(confirmedClass.displayNameJa)」の学習データに追加")
+                        }
+                    }
+                    .font(.caption.bold())
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(viewModel.isCapturingTrainingSample || viewModel.addedCurrentScanToTraining)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

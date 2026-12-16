@@ -47,7 +47,7 @@ public struct ScanRecordExporter: Sendable {
         guard !record.scanId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ScanExportError.missingScanId
         }
-        guard record.schemaVersion.hasPrefix("1.") else {
+        guard record.schemaVersion.hasPrefix("1.") || record.schemaVersion.hasPrefix("2.") else {
             throw ScanExportError.unsupportedSchemaVersion(record.schemaVersion)
         }
         guard Data(base64Encoded: record.images.ambientROIImageBase64) != nil else {

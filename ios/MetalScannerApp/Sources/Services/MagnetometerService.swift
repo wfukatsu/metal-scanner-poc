@@ -12,17 +12,17 @@ public final class MagnetometerService: ObservableObject {
     @Published public private(set) var statusMessage: String = "磁気センサー未計測"
     @Published public private(set) var isSampling: Bool = false
 
-    private let motionManager = CMMotionManager()
+    private let sampler = MagnetometerSampler()
 
     public init() {
-        self.isAvailable = motionManager.isMagnetometerAvailable
+        self.isAvailable = sampler.isAvailable
         if !isAvailable {
             self.statusMessage = "この端末では磁気センサーを利用できません（nullとして記録）"
         }
     }
 
     public func captureBaseline() async {
-        guard motionManager.isMagnetometerAvailable else {
+        guard sampler.isAvailable else {
             isAvailable = false
             baselineMicroTesla = nil
             statusMessage = "磁気センサー非対応のため基準値を取得できません"
@@ -31,7 +31,7 @@ public final class MagnetometerService: ObservableObject {
         isSampling = true
         defer { isSampling = false }
 
-        if let value = await sampleAverageMagnitude(durationSeconds: 0.6) {
+        if let value = await sampler.sampleAverageMagnitude(durationSeconds: 0.6) {
             baselineMicroTesla = round2(value)
             statusMessage = String(format: "基準値: %.1f µT（試料から離れた状態で取得）", value)
         } else {
@@ -41,7 +41,7 @@ public final class MagnetometerService: ObservableObject {
     }
 
     public func sampleForCurrentScan() async -> MagneticFieldReading {
-        guard motionManager.isMagnetometerAvailable else {
+        guard sampler.isAvailable else {
             isAvailable = false
             return .unavailable(reason: "磁気センサーが利用できません")
         }
@@ -49,7 +49,7 @@ public final class MagnetometerService: ObservableObject {
         isSampling = true
         defer { isSampling = false }
 
-        guard let specimenValue = await sampleAverageMagnitude(durationSeconds: 0.5) else {
+        guard let specimenValue = await sampler.sampleAverageMagnitude(durationSeconds: 0.5) else {
             latestMicroTesla = nil
             statusMessage = "試料接近時の磁場取得に失敗しました"
             return MagneticFieldReading(
@@ -92,20 +92,37 @@ public final class MagnetometerService: ObservableObject {
         statusMessage = isAvailable ? "磁気基準値をリセットしました" : "この端末では磁気センサーを利用できません"
     }
 
-    private func sampleAverageMagnitude(durationSeconds: TimeInterval) async -> Double? {
+    private func round2(_ value: Double) -> Double {
+        (value * 100.0).rounded() / 100.0
+    }
+}
+
+/// Runs CoreMotion magnetometer sampling outside `@MainActor` so the Objective-C
+/// callback closure executed on `OperationQueue` never triggers Swift 6 main-actor
+/// isolation assertions (`dispatch_assert_queue`).
+private final class MagnetometerSampler: @unchecked Sendable {
+    private let motionManager = CMMotionManager()
+    private let queue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "com.example.metalscanner.magnetometer"
+        queue.maxConcurrentOperationCount = 1
+        return queue
+    }()
+
+    var isAvailable: Bool {
+        motionManager.isMagnetometerAvailable
+    }
+
+    func sampleAverageMagnitude(durationSeconds: TimeInterval) async -> Double? {
         guard motionManager.isMagnetometerAvailable else { return nil }
         motionManager.magnetometerUpdateInterval = 0.05
 
         return await withCheckedContinuation { continuation in
-            let queue = OperationQueue()
-            queue.maxConcurrentOperationCount = 1
             let box = MagnetometerSampleBox()
 
             let finish: @Sendable () -> Void = { [weak self] in
                 guard let collected = box.finishAndDrain() else { return }
-                Task { @MainActor in
-                    self?.motionManager.stopMagnetometerUpdates()
-                }
+                self?.motionManager.stopMagnetometerUpdates()
                 if collected.isEmpty {
                     continuation.resume(returning: nil)
                 } else {
@@ -131,10 +148,6 @@ public final class MagnetometerService: ObservableObject {
                 finish()
             }
         }
-    }
-
-    private func round2(_ value: Double) -> Double {
-        (value * 100.0).rounded() / 100.0
     }
 }
 

@@ -422,3 +422,160 @@ func testJSONExportRoundTripAndNullDistinction() throws {
     #expect(decoded.groundTruth.materialClass == .brass)
     #expect(decoded.images == makeSampleImages())
 }
+
+// MARK: - FR-18 On-Device Core ML / NPU Feature Vector & Scoring Tests
+
+@Test("FR-18: MultimodalFeatureVectorBuilder builds deterministic 1552-dim vector and validates dimensions")
+func testMultimodalFeatureVectorBuilder() throws {
+    let extractor = FeatureExtractor()
+    let ambient = try RGBAImageBuffer.solid(r: 180, g: 120, b: 80)
+    let flash = try RGBAImageBuffer.solid(r: 220, g: 150, b: 100)
+    let features = try extractor.extractFeatures(
+        ambient: ambient,
+        flash: flash,
+        magneticField: MagneticFieldReading(
+            status: .measured,
+            baselineMicroTesla: 45.0,
+            specimenMicroTesla: 95.0,
+            deltaMicroTesla: 50.0
+        )
+    )
+
+    let builder = MultimodalFeatureVectorBuilder()
+    let embA = [Float](repeating: 2.0, count: MultimodalFeatureVectorBuilder.visionEmbeddingDim)
+    let embB = [Float](repeating: 1.0, count: MultimodalFeatureVectorBuilder.visionEmbeddingDim)
+
+    let vector = try builder.build(
+        ambientVisionEmbedding: embA,
+        flashVisionEmbedding: embB,
+        features: features
+    )
+    #expect(vector.count == MultimodalFeatureVectorBuilder.totalDimension)
+    #expect(vector.count == 1552)
+    // Last two dims: magnetic available flag (1.0) and delta/100 (0.5)
+    #expect(abs(vector[1550] - 1.0) < 1e-5)
+    #expect(abs(vector[1551] - 0.5) < 1e-5)
+
+    // Wrong dimension throws
+    #expect(throws: MultimodalFeatureVectorError.self) {
+        _ = try builder.build(
+            ambientVisionEmbedding: [Float](repeating: 0.0, count: 10),
+            flashVisionEmbedding: embB,
+            features: features
+        )
+    }
+}
+
+@Test("FR-18: OnDeviceMLResult abstains to unknown on low confidence and preserves scores in JSON round-trip")
+func testOnDeviceMLResultScoringAndRoundTrip() throws {
+    let uncertain = OnDeviceMLResult.fromScores(
+        classScores: ["stainless": 0.42, "aluminum": 0.38, "titanium": 0.20],
+        inferenceDurationMs: 4.2,
+        trainedSampleCount: 12,
+        trainedClassCount: 3,
+        computeBackend: "Core ML + Vision FeaturePrint (Apple Neural Engine / .all)"
+    )
+    #expect(uncertain.status == .predicted)
+    #expect(uncertain.predictedClass == .unknown)
+    #expect(uncertain.rawTopClass == .stainless)
+
+    let confident = OnDeviceMLResult.fromScores(
+        classScores: ["copper": 0.91, "brass": 0.07, "stainless": 0.02],
+        inferenceDurationMs: 3.1,
+        trainedSampleCount: 18,
+        trainedClassCount: 3,
+        computeBackend: "Core ML + Vision FeaturePrint (Apple Neural Engine / .all)"
+    )
+    #expect(confident.status == .predicted)
+    #expect(confident.predictedClass == .copper)
+    #expect(confident.rawTopClass == .copper)
+
+    let extractor = FeatureExtractor()
+    let img = try RGBAImageBuffer.solid(r: 180, g: 105, b: 75)
+    let features = try extractor.extractFeatures(ambient: img, flash: img, magneticField: .unavailable(reason: "test"))
+    var state = ScanSessionState()
+    let coordinator = ScanSessionCoordinator()
+    _ = coordinator.completeCapture(
+        state: &state,
+        images: makeSampleImages(),
+        captureConditions: makeDefaultConditions(),
+        features: features,
+        coreMLResult: confident
+    )
+    let data = try coordinator.exportCurrentScanJSON(from: state)
+    let decoded = try ScanRecordExporter().decode(from: data)
+    #expect(decoded.coreMLResult?.predictedClass == .copper)
+    #expect(decoded.coreMLResult?.trainedSampleCount == 18)
+}
+
+@Test("Live preview evaluator scores warm metals, withholds silvery metals, and smooths scores across frames")
+func testLivePreviewEvaluatorAndSmoother() throws {
+    let extractor = FeatureExtractor()
+    let evaluator = LivePreviewEvaluator()
+
+    let copperImg = try RGBAImageBuffer.solid(r: 190, g: 112, b: 78)
+    let copperStats = try extractor.extractFeatures(ambient: copperImg, flash: copperImg, magneticField: .unavailable(reason: "live")).ambient
+    let liveCopper = evaluator.evaluateOpticalHeuristic(ambientStats: copperStats, inferenceDurationMs: 2.5)
+    #expect(liveCopper.predictedClass == .copper)
+    #expect(liveCopper.score >= 0.55)
+    #expect(!liveCopper.topCandidates.isEmpty)
+
+    let silverImg = try RGBAImageBuffer.solid(r: 182, g: 184, b: 186)
+    let silverStats = try extractor.extractFeatures(ambient: silverImg, flash: silverImg, magneticField: .unavailable(reason: "live")).ambient
+    let liveSilver = evaluator.evaluateOpticalHeuristic(ambientStats: silverStats, inferenceDurationMs: 2.0)
+    #expect(liveSilver.predictedClass == .unknown)
+    #expect(liveSilver.topCandidates.count == 3)
+
+    var smoother = LiveScoreSmoother(alpha: 0.5)
+    let s1 = smoother.update(with: ["copper": 0.8, "brass": 0.2])
+    let s2 = smoother.update(with: ["copper": 0.6, "brass": 0.4])
+    #expect(abs((s1["copper"] ?? 0) - 0.8) < 1e-6)
+    #expect(abs((s2["copper"] ?? 0) - 0.7) < 1e-6)
+}
+
+@Test("Flash precision refinement combines NPU dual-image scores, flash stability, and magnetic prior")
+func testPrecisionRefinementWithFlashAndMagnetometer() throws {
+    let extractor = FeatureExtractor()
+    let ambient = try RGBAImageBuffer.solid(r: 120, g: 122, b: 125)
+    let flash = try RGBAImageBuffer.solid(r: 168, g: 170, b: 173)
+    let features = try extractor.extractFeatures(
+        ambient: ambient,
+        flash: flash,
+        magneticField: MagneticFieldReading(
+            status: .measured,
+            baselineMicroTesla: 45.0,
+            specimenMicroTesla: 92.0,
+            deltaMicroTesla: 47.0
+        )
+    )
+    let localResult = LocalRuleClassifier().classify(features: features)
+    let mlResult = OnDeviceMLResult.fromScores(
+        classScores: ["carbon_steel": 0.62, "stainless": 0.28, "aluminum": 0.10],
+        inferenceDurationMs: 5.0,
+        trainedSampleCount: 24,
+        trainedClassCount: 4,
+        computeBackend: "Apple Neural Engine (NPU)"
+    )
+
+    let liveBefore = LivePreviewEstimate(
+        predictedClass: .carbonSteel,
+        score: 0.54,
+        topCandidates: [ScoredMaterialCandidate(materialClass: .carbonSteel, score: 0.54)],
+        source: .coreMLNPU,
+        inferenceDurationMs: 12.0,
+        hintText: "live"
+    )
+
+    let refined = PrecisionRefinementEngine().refine(
+        features: features,
+        captureConditions: makeDefaultConditions(flashSupported: true),
+        localResult: localResult,
+        coreMLResult: mlResult,
+        liveEstimateBeforeFlash: liveBefore
+    )
+    #expect(refined.predictedClass == .carbonSteel)
+    #expect(refined.score > liveBefore.score)
+    #expect(refined.flashFired == true)
+    #expect(refined.usedCoreMLNPU == true)
+    #expect(refined.usedMagneticField == true)
+}

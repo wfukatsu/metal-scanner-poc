@@ -45,6 +45,8 @@ public struct ScanSessionCoordinator: Sendable {
         images: ScanImages,
         captureConditions: CaptureConditions,
         features: FeatureSet,
+        coreMLResult: OnDeviceMLResult? = nil,
+        refinedResult: PrecisionRefinementResult? = nil,
         provenance: ProvenanceRecord? = nil,
         scanId: String = UUID().uuidString.lowercased(),
         timestamp: Date = Date()
@@ -57,6 +59,8 @@ public struct ScanSessionCoordinator: Sendable {
             captureConditions: captureConditions,
             features: features,
             localResult: localResult,
+            coreMLResult: coreMLResult,
+            refinedResult: refinedResult,
             aiResult: .notRequested,
             comparison: ComparisonSummary.evaluate(local: localResult, ai: .notRequested),
             groundTruth: .unconfirmed,
